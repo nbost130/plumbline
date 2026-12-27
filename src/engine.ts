@@ -9,8 +9,8 @@
 // against a baseline. "advisory" checks (D1c D2 K-* N) are report lines only and never fail anything.
 // Secrets and env reads outside the loader belong to gitleaks and each repo's linter; they are not
 // reimplemented here.
-import { readFileSync, existsSync, readdirSync, statSync, lstatSync } from "node:fs";
-import { join, basename } from "node:path";
+import { readFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync } from "node:fs";
+import { join, basename, normalize, sep } from "node:path";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -61,19 +61,35 @@ export function stripComments(file: string, text: string): string[] {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
   const out: string[] = [];
   let inBlock = false;
-  let q: string | null = null;             // open quote; only a JS template string stays open across lines
+  // JS template strings nest (`a ${ `b` } c`) and span lines, so they live on a stack that survives the
+  // line break: "tpl" is template text, a number is an open `${` with that many unclosed braces.
+  const stack: ("tpl" | number)[] = [];
   for (const raw of text.split("\n")) {
     let line = "";
-    if (q !== "`" || !jsLike) q = null;
+    let q: string | null = null;           // an open '...' or "..." string; these never span lines
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i], n = raw[i + 1];
+      const top = stack[stack.length - 1];
       if (inBlock) { if (c === "*" && n === "/") { inBlock = false; i++; } continue; }
       if (q) { line += c; if (c === "\\") { line += n ?? ""; i++; } else if (c === q) q = null; continue; }
-      if (c === '"' || c === "'" || c === "`") { q = c; line += c; continue; }
+      if (jsLike && top === "tpl") {
+        line += c;
+        if (c === "\\") { line += n ?? ""; i++; }
+        else if (c === "`") stack.pop();
+        else if (c === "$" && n === "{") { line += n; i++; stack.push(0); }
+        continue;
+      }
+      if (c === '"' || c === "'") { q = c; line += c; continue; }
       if (jsLike) {
+        if (c === "`") { stack.push("tpl"); line += c; continue; }
         if (c === "/" && n === "/") break;
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
-      } else if (c === "#" && (i === 0 || /\s/.test(raw[i - 1]))) break;
+        if (typeof top === "number") {
+          if (c === "{") stack[stack.length - 1] = top + 1;
+          else if (c === "}") { if (top === 0) stack.pop(); else stack[stack.length - 1] = top - 1; }
+        }
+      } else if (c === "`") { q = c; line += c; continue; }
+      else if (c === "#" && (i === 0 || /\s/.test(raw[i - 1]))) break;
       line += c;
     }
     out.push(line);
@@ -92,6 +108,7 @@ export function lineRules(hosts: string[]): LineRule[] {
     { rule: "H1-home-path", re: /(?<![\w$.{])\/(?:Users|home)\/(?!(?:YOUR_USER|runner|linuxbrew|user|example|Shared)\b|<)[A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9_-]/gi },
     // Not followed by another digit or octet, or by a CIDR suffix (/8, /24); a URL path is still a hit.
     { rule: "H2-private-ip", re: /(?<![\d.\w])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d|\/(?:3[0-2]|[12]?\d)(?![\w.-]))/g, keep: validIp },
+    { rule: "H2-private-ip", re: /(?<=\/\/|@)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d)/g, keep: validIp },
     { rule: "H3-fleet-host", re: new RegExp(`[a-z0-9-]+\\.[a-z0-9-]+\\.ts\\.net\\b${fleet}`, "gi") },
   ];
 }
@@ -132,7 +149,10 @@ const DIRECTIVE = /^[ \t]*(#|\/\/|--|\/\*|\*)[ \t]*config-home:[ \t]*(home|regis
 const PATH_ARG = /^[\w.@/-]+$/;
 const FLAG_ARG = /^--[a-z][a-z0-9-]*$/;
 // Only lines that are entirely comment count: a directive-looking line inside a string is not one.
-export function parseDirectives(file: string, text: string, d: Directives): Directives {
+// `as` is the identity file-scoped directives (home, registry, installed-as) attach to; it defaults to
+// `file`, whose extension picks the comment syntax. An external directives file gets an identity that
+// cannot equal a repo path, so its registry marker never exempts a repo file of the same name.
+export function parseDirectives(file: string, text: string, d: Directives, as: string = file): Directives {
   if (!text.includes("config-home:")) return d;
   const raw = text.split("\n");
   const code = stripComments(file, text);
@@ -143,10 +163,10 @@ export function parseDirectives(file: string, text: string, d: Directives): Dire
     if (m[1] === "--" ? !dashComments : (code[i] ?? "").trim() !== "") return;
     const body = m[1] === "/*" || m[1] === "*" ? m[3].replace(/\*\/\s*$/, "") : m[3];
     const args = body.trim().split(/\s+/).filter(Boolean);
-    if (m[2] === "home" && args.length <= 1 && (!args[0] || PATH_ARG.test(args[0]))) d.homes.add(args[0] ?? file);
-    else if (m[2] === "registry" && args.length === 0) d.registries.add(file);
-    else if (m[2] === "bind" && args.length === 2 && /^[A-Z][A-Z0-9_]*$/.test(args[0]) && FLAG_ARG.test(args[1])) d.binds.push({ key: args[0], flag: args[1], at: file });
-    else if (m[2] === "installed-as" && args.length === 1 && args[0].startsWith("/") && PATH_ARG.test(args[0])) d.installedAs.push({ path: args[0], file });
+    if (m[2] === "home" && args.length <= 1 && (!args[0] || PATH_ARG.test(args[0]))) d.homes.add(args[0] ?? as);
+    else if (m[2] === "registry" && args.length === 0) d.registries.add(as);
+    else if (m[2] === "bind" && args.length === 2 && /^[A-Z][A-Z0-9_]*$/.test(args[0]) && FLAG_ARG.test(args[1])) d.binds.push({ key: args[0], flag: args[1], at: as });
+    else if (m[2] === "installed-as" && args.length === 1 && args[0].startsWith("/") && PATH_ARG.test(args[0])) d.installedAs.push({ path: args[0], file: as });
   });
   return d;
 }
@@ -168,7 +188,7 @@ export function newSinceBaseline(hits: Hit[], baseline: string[]): Hit[] {
 }
 export function parseBaseline(json: string): string[] {
   const v = JSON.parse(json);
-  if (!Array.isArray(v) || !v.every((x) => typeof x === "string" && /^[\w-]+\|.+\|[0-9a-f]{12}$/.test(x))) throw new Error("config-home: baseline must be a JSON array of fingerprint strings");
+  if (!Array.isArray(v) || !v.every((x) => typeof x === "string" && /^[\w-]+\|[\s\S]+\|[0-9a-f]{12}$/.test(x))) throw new Error("config-home: baseline must be a JSON array of fingerprint strings");
   return v;
 }
 
@@ -182,6 +202,18 @@ function git(repo: string, args: string[], ok: number[] = [0]): { status: number
 const scannable = (f: string) => (CODE.test(f) || ENV_FORMAT.test(f) || CONVENTION_HOME.test(f)) && !TEST.test(f) && !GEN.test(f) && !DOCS.test(f);
 const isEnvFormat = (f: string, d: Directives) => ENV_FORMAT.test(f) || basename(f) === "config.env" || d.installedAs.some((x) => x.file === f);
 
+// True when position `at` sits inside a quoted argument of a grep or rg command on this line: there the
+// flag text is a pattern being searched for, not a flag being passed.
+function inSearchPattern(ln: string, at: number): boolean {
+  const cmd = /(?:^|[\s;|&(])(?:e|f)?grep\b|(?:^|[\s;|&(])rg\b/g;
+  let m: RegExpExecArray | null, start = -1;
+  while ((m = cmd.exec(ln)) && m.index < at) start = m.index;
+  if (start < 0 || /[;|&]/.test(ln.slice(start + 1, at).replace(/'[^']*'|"[^"]*"/g, ""))) return false;
+  let q: string | null = null;
+  for (let i = start; i < at; i++) { const c = ln[i]; if (q) { if (c === q) q = null; } else if (c === "'" || c === '"') q = c; }
+  return q !== null;
+}
+
 // ── Warn-tier scan of one file: shared by check, staged and added, so all three agree ─────────────
 export function warnHits(file: string, text: string, d: Directives, rules: LineRule[], opts: { registry?: boolean } = {}): Hit[] {
   if (isEnvFormat(file, d)) return [];                      // host values belong in env-format override files
@@ -191,11 +223,15 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
   const binds = d.binds.map((b) => ({ ...b, res: bindRegexes(b.flag) }));
   stripComments(file, text).forEach((ln, i) => {
     const line = i + 1, rawLine = raw[i] ?? "";
-    if (!registry) for (const r of rules) {
-      const seen = new Set<string>();
-      for (const m of ln.matchAll(r.re)) if ((!r.keep || r.keep(m[0])) && !seen.has(m[0])) { seen.add(m[0]); out.push(mkHit(r.rule, "warn", file, line, rawLine, m[0])); }
+    const seen = new Set<string>();                        // one hit per rule and literal on a line
+    if (!registry) for (const r of rules) for (const m of ln.matchAll(r.re)) {
+      const k = `${r.rule}\u0000${m[0]}`;
+      if ((!r.keep || r.keep(m[0])) && !seen.has(k)) { seen.add(k); out.push(mkHit(r.rule, "warn", file, line, rawLine, m[0])); }
     }
-    for (const b of binds) for (const re of b.res) for (const m of ln.matchAll(re)) out.push(mkHit("D1a-bound-flag-literal", "warn", file, line, rawLine, `${b.flag} ${m[2]} (bound to ${b.key})`));
+    for (const b of binds) for (const re of b.res) for (const m of ln.matchAll(re)) {
+      if (inSearchPattern(ln, m.index ?? 0)) continue;
+      out.push(mkHit("D1a-bound-flag-literal", "warn", file, line, rawLine, `${b.flag} ${m[2]} (bound to ${b.key})`));
+    }
   });
   return out;
 }
@@ -204,6 +240,7 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
 export type CheckResult = { hits: Hit[]; homes: string[]; files: number };
 export function check(repo: string, opts: { extraDirectives?: string; hosts?: string[] } = {}): CheckResult {
   const tracked = git(repo, ["ls-files", "-z"]).stdout.split("\0").filter(Boolean);
+  const realRepo = realpathSync(git(repo, ["rev-parse", "--show-toplevel"]).stdout.trim());
   const scan = tracked.filter(scannable);
   // Symlinks (their target may be outside the repo), submodules and binary files are skipped on purpose.
   // Any other file that cannot be read stops the scan: an incomplete scan must not pass.
@@ -212,13 +249,14 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
     let st;
     try { st = lstatSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } // deleted in the working tree
     if (!st.isFile()) return null;
+    if (!realpathSync(p).startsWith(realRepo + sep)) return null;         // a parent directory links out of the repo
     const t = readFileSync(p, "utf8");
     return t.includes("\u0000") ? null : t;
   };
   const d = emptyDirectives();
   const texts = new Map<string, string>();
   for (const f of scan) { const t = read(f); if (t !== null) { texts.set(f, t); parseDirectives(f, t, d); } }
-  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readFileSync(opts.extraDirectives, "utf8"), d);
+  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readFileSync(opts.extraDirectives, "utf8"), d, `<extra>/${opts.extraDirectives}`);
   for (const f of scan) if (CONVENTION_HOME.test(f)) d.homes.add(f);
   for (const x of d.installedAs) d.homes.add(x.file);
   const isHome = (f: string) => d.homes.has(f);
@@ -306,7 +344,7 @@ export function repoDirectives(repo: string, opts: { index?: boolean; extraDirec
     parseDirectives(f, text, d);
   }
   const extra = opts.extraDirectives ?? process.env.CONFIG_HOME_EXTRA_DIRECTIVES;
-  if (extra) parseDirectives(basename(extra), readFileSync(extra, "utf8"), d);
+  if (extra) parseDirectives(basename(extra), readFileSync(extra, "utf8"), d, `<extra>/${extra}`);
   return d;
 }
 
@@ -314,30 +352,40 @@ export function repoDirectives(repo: string, opts: { index?: boolean; extraDirec
 // `text` is the new content (a whole file, or the replacement text of an edit). The file's own
 // registry marker counts whether it is in `text` or already in the file (from `directives`).
 export function checkAdded(file: string, text: string, opts: { directives?: Directives; hosts?: string[]; registry?: boolean } = {}): Hit[] {
+  file = normalize(file).replace(/^(\.\/)+/, "");
   if (!scannable(file)) return [];
-  const d = opts.directives ?? emptyDirectives();
-  const registry = opts.registry ?? isRegistryText(file, text);
-  return warnHits(file, text, d, lineRules(opts.hosts ?? fleetHosts()), { registry });
+  const base = opts.directives ?? emptyDirectives();
+  const own = parseDirectives(file, text, emptyDirectives());          // a new file can declare itself
+  const d: Directives = { ...base, registries: new Set([...base.registries, ...own.registries]), installedAs: [...base.installedAs, ...own.installedAs] };
+  return warnHits(file, text, d, lineRules(opts.hosts ?? fleetHosts()), { registry: opts.registry });
 }
 
 // ── Staged changes (pre-commit) ───────────────────────────────────────────────────────────────────
 // Scans each staged file's full staged content, so comments and strings that open outside the patch
 // are understood, then keeps only hits on added lines (from the -U0 hunk headers).
 export function checkStaged(repo: string, opts: { extraDirectives?: string; hosts?: string[] } = {}): Hit[] {
-  const files = git(repo, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=ACM"]).stdout.split("\0").filter(Boolean).filter(scannable);
-  if (!files.length) return [];
+  // name-status keeps rename detection, so an unchanged move adds no lines; a rename is diffed against its source.
+  const tok = git(repo, ["diff", "--cached", "--name-status", "-z", "-M", "--diff-filter=ACMR"]).stdout.split("\0").filter(Boolean);
+  const entries: { file: string; paths: string[] }[] = [];
+  for (let i = 0; i < tok.length; ) {
+    const status = tok[i++];
+    if (status.startsWith("R")) { const [from, to] = [tok[i++], tok[i++]]; entries.push({ file: to, paths: [from, to] }); }
+    else { const f = tok[i++]; entries.push({ file: f, paths: [f] }); }
+  }
+  const wanted = entries.filter((e) => scannable(e.file));
+  if (!wanted.length) return [];
   const d = repoDirectives(repo, { index: true, extraDirectives: opts.extraDirectives });
   const rules = lineRules(opts.hosts ?? fleetHosts());
-  return files.flatMap((f) => {
-    const hunks = git(repo, ["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--", `:(literal)${f}`]).stdout;
+  return wanted.flatMap(({ file, paths }) => {
+    const hunks = git(repo, ["diff", "--cached", "-U0", "-M", "--inter-hunk-context=0", "--no-textconv", "--no-color", "--no-ext-diff", "--", ...paths.map((p) => `:(literal)${p}`)]).stdout;
     const added = new Set<number>();
     for (const m of hunks.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
       const start = Number(m[1]), count = m[2] === undefined ? 1 : Number(m[2]);
       for (let i = 0; i < count; i++) added.add(start + i);
     }
     if (!added.size) return [];
-    const blob = git(repo, ["show", `:${f}`]).stdout;
+    const blob = git(repo, ["show", `:${file}`]).stdout;
     if (blob.includes("\u0000")) return [];
-    return warnHits(f, blob, d, rules).filter((h) => added.has(h.line));
+    return warnHits(file, blob, d, rules).filter((h) => added.has(h.line));
   });
 }

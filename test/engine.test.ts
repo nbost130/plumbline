@@ -236,3 +236,64 @@ describe("fleet hosts come from configuration", () => {
     expect(fleetHosts(env).sort()).toEqual(["alpha", "beta", "delta", "gamma"]);
   });
 });
+
+describe("closure review round 2", () => {
+  test("a tracked file under a parent directory that links out of the repo is not read", () => {
+    const outside = tmp("config-home-outside-dir-");
+    writeFileSync(join(outside, "x.ts"), 'const m = "10.20.0.88";\n');
+    const dir = repo({ "lib/x.ts": "const ok = 1;\n" }, { commit: true });
+    rmSync(join(dir, "lib"), { recursive: true });
+    symlinkSync(outside, join(dir, "lib"));
+    expect(check(dir, { hosts: HOSTS }).hits.filter((h) => h.tier === "warn")).toEqual([]);
+  });
+  test("added: ./ paths match the registry, and a new file can declare itself installed-as", () => {
+    const d = emptyDirectives(); d.registries.add("fleet/known.ts");
+    expect(checkAdded("./fleet/known.ts", 'const h = "10.20.0.2";', { hosts: HOSTS, directives: d })).toEqual([]);
+    expect(checkAdded("host/new.conf", "# config-home: installed-as /etc/app/new.conf\nBRIDGE=10.20.0.1", { hosts: HOSTS })).toEqual([]);
+  });
+  test("nested templates: a registry-looking line inside one is not a directive, and a URL inside one is code", () => {
+    const nested = "const t = `outer ${ `\n// config-home: registry\n` } end`;\nconst ip = \"10.20.0.3\";";
+    expect(lits(added("src/n.ts", nested))).toEqual(["10.20.0.3"]);
+    const url = "const t = `a\n${ `see http://10.20.0.4/x` }\n`;";
+    expect(lits(added("src/u.ts", url))).toEqual(["10.20.0.4"]);
+  });
+  test("an IP after // is a host even when a numeric path follows; a bare CIDR still passes", () => {
+    expect(lits(added("src/a.ts", 'fetch("http://10.20.0.66/24")'))).toEqual(["10.20.0.66"]);
+    expect(added("src/a.ts", 'const net = "10.20.0.0/24";')).toEqual([]);
+  });
+  test("staged: an unchanged rename adds nothing; merged hunks and text converters do not shift lines", () => {
+    const dir = repo({ "src/a.ts": 'const x = 1;\nconst ip = "10.20.0.1";\nconst y = 2;\n' }, { commit: true });
+    g(dir, "mv", "src/a.ts", "src/b.ts");
+    expect(checkStaged(dir, { hosts: HOSTS })).toEqual([]);
+    g(dir, "commit", "-qm", "mv");
+    g(dir, "config", "diff.interHunkContext", "1");
+    write(dir, { "src/b.ts": 'const x = 10;\nconst ip = "10.20.0.1";\nconst y = 20;\n' });
+    g(dir, "add", "src/b.ts");
+    expect(checkStaged(dir, { hosts: HOSTS })).toEqual([]);
+    g(dir, "commit", "-qm", "edit");
+    write(dir, { ".gitattributes": "*.ts diff=hdr\n" }); g(dir, "add", ".gitattributes"); g(dir, "commit", "-qm", "attr");
+    g(dir, "config", "diff.hdr.textconv", "sh -c 'echo HEADER; cat \"$0\"'");
+    write(dir, { "src/b.ts": 'const z = "10.20.0.9";\nconst x = 10;\nconst ip = "10.20.0.1";\nconst y = 20;\n' });
+    g(dir, "add", "src/b.ts");
+    expect(checkStaged(dir, { hosts: HOSTS }).map((h) => [h.literal, h.line])).toEqual([["10.20.0.9", 1]]);
+  });
+  test("an external directives file never exempts a repo file of the same name", () => {
+    const ext = join(tmp("config-home-ext-"), "a.ts");
+    writeFileSync(ext, "// config-home: registry\n");
+    const dir = repo({ "a.ts": 'const ip = "10.20.0.1";\n' });
+    expect(lits(check(dir, { hosts: HOSTS, extraDirectives: ext }).hits)).toEqual(["10.20.0.1"]);
+    expect(lits(checkStaged(dir, { hosts: HOSTS, extraDirectives: ext }))).toEqual(["10.20.0.1"]);
+  });
+  test("a baseline written for a filename with a line break loads again", () => {
+    const dir = repo({ "src/odd\nname.ts": 'const ip = "10.20.0.1";\n' });
+    const base = join(tmp("config-home-base-"), "b.json");
+    expect(cli(["check", dir, "--write-baseline", base]).status).toBe(0);
+    expect(cli(["check", dir, "--baseline", base]).status).toBe(0);
+  });
+  test("a bound flag inside any quoted grep pattern is a search, not a value; sh -c still counts", () => {
+    const d = parseDirectives("config.env", "# config-home: bind LEVEL --level\n", emptyDirectives());
+    expect(added("ops/check.sh", "pgrep -af agent | grep -Fq -- 'prefix --level WARN'", d)).toEqual([]);
+    expect(rules(added("ops/run.sh", "sh -c 'agent --level WARN'", d))).toEqual(["D1a-bound-flag-literal"]);
+    expect(rules(added("ops/run.sh", "grep -q x log && agent --level WARN", d))).toEqual(["D1a-bound-flag-literal"]);
+  });
+});
