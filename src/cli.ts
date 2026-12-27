@@ -14,8 +14,8 @@
 // Terminal output names rule, file, line and the matched value only; source lines appear only in --json
 // and `added` output, which go to local consumers, so a CI log never carries a neighbouring secret.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { check, checkAdded, checkStaged, newSinceBaseline, parseBaseline, repoDirectives, isRegistryText, type Hit } from "./engine";
-import { loadRepoConfig, ConfigError } from "./config";
+import { check, checkAdded, checkStaged, newSinceBaseline, parseBaseline, repoDirectives, isRegistryText, readRegularFile, type Hit } from "./engine";
+import { loadRepoConfig, resolveHosts, ConfigError } from "./config";
 import pkg from "../package.json" with { type: "json" };
 
 const FIX_HINT =
@@ -55,10 +55,11 @@ function main(argv: string[]): number {
   const repo = positional[0] ?? ".";
   const cfg = loadRepoConfig(repo);
   const on = cfg.tools.includes("config-home");
+  const hosts = on ? resolveHosts(cfg, repo) : [];
 
   if (cmd === "check") {
     if (!on) { console.log(`plumbline check: ${repo}  no tools enabled in ${cfg.source}`); return 0; }
-    const r = check(repo, { extraDirectives });
+    const r = check(repo, { extraDirectives, hosts });
     const wb = values.get("--write-baseline");
     if (wb) {
       writeFileSync(wb, JSON.stringify(r.hits.map((h) => h.fp).sort(), null, 1) + "\n");
@@ -67,7 +68,7 @@ function main(argv: string[]): number {
     }
     const base = values.get("--baseline") ?? cfg.baseline;
     if (base && !existsSync(base)) throw new Usage(`baseline not found: ${base}`);
-    const hits = base ? newSinceBaseline(r.hits, parseBaseline(readFileSync(base, "utf8"))) : r.hits;
+    const hits = base ? newSinceBaseline(r.hits, parseBaseline(readRegularFile(base, "baseline"))) : r.hits;
     const warn = hits.filter((h) => h.tier === "warn");
     if (flags.has("--json")) {
       console.log(JSON.stringify({ repo, files: r.files, homes: r.homes, hits }, null, 1));
@@ -75,7 +76,7 @@ function main(argv: string[]): number {
     }
     const by = new Map<string, Hit[]>();
     for (const h of hits) by.set(h.rule, [...(by.get(h.rule) ?? []), h]);
-    console.log(`plumbline check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}${base ? "  (new since baseline)" : ""}`);
+    console.log(`plumbline check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}  hosts=${hosts.length}${base ? "  (new since baseline)" : ""}`);
     for (const [rule, hs] of [...by].sort()) console.log(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
     for (const h of warn) console.log(`  NEW ${h.rule} ${where(h)}  ${h.literal}`);
     if (warn.length) console.log(FIX_HINT);
@@ -84,7 +85,7 @@ function main(argv: string[]): number {
 
   if (cmd === "staged") {
     if (!on) return 0;
-    const hs = checkStaged(repo, { extraDirectives });
+    const hs = checkStaged(repo, { extraDirectives, hosts });
     for (const h of hs) console.error(`plumbline: ${h.rule} ${where(h)}: ${h.literal}`);
     if (hs.length) console.error(`plumbline: ${hs.length} hard-coded value(s) added.\n${FIX_HINT}`);
     return hs.length && flags.has("--block") ? 1 : 0;
@@ -96,7 +97,7 @@ function main(argv: string[]): number {
     if (!on) { console.log("[]"); return 0; }
     const d = repoDirectives(repo, { extraDirectives });
     const text = readFileSync(0, "utf8");
-    console.log(JSON.stringify(checkAdded(file, text, { directives: d, registry: d.registries.has(file) || isRegistryText(file, text) })));
+    console.log(JSON.stringify(checkAdded(file, text, { directives: d, hosts, registry: d.registries.has(file) || isRegistryText(file, text) })));
     return 0;
   }
   return 0;

@@ -392,3 +392,61 @@ describe("write-time guard support (v0.1.4)", () => {
   });
 });
 
+
+describe("plumbline.json hosts (v0.1.5)", () => {
+  const bare = (args: string[], env: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent", ...env } });
+  const sshRepo = (cfg: object) => repo({ "plumbline.json": JSON.stringify(cfg), "deploy.sh": "ssh skyforge uptime\n" }, { commit: true });
+  test("validates the hosts block", () => {
+    expect(parseRepoConfig('{"hosts":{"env":"CI_HOSTS","file":"~/h","dir":"$D/hosts","names":["a-1"],"required":true}}').hosts).toEqual({ env: "CI_HOSTS", file: "~/h", dir: "$D/hosts", names: ["a-1"], required: true });
+    expect(() => parseRepoConfig('{"hosts":[]}')).toThrow(/must be an object/);
+    expect(() => parseRepoConfig('{"hosts":{"envv":"X"}}')).toThrow(/unknown key "hosts.envv"/);
+    expect(() => parseRepoConfig('{"hosts":{"env":"not a name"}}')).toThrow(/environment variable name/);
+    expect(() => parseRepoConfig('{"hosts":{"names":["bad name"]}}')).toThrow(/host names/);
+    expect(() => parseRepoConfig('{"hosts":{"required":"yes"}}')).toThrow(/true or false/);
+  });
+  test("env: a named variable supplies the names (the CI-secret case)", () => {
+    const dir = sshRepo({ hosts: { env: "CI_FLEET" } });
+    expect(bare(["check", dir]).status).toBe(0);
+    const r = bare(["check", dir], { CI_FLEET: "skyforge, other" });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("hosts=2");
+    expect(r.stdout).toContain("H3-fleet-host");
+  });
+  test("file and dir expand ~ and $VAR; a relative path is from the repo root", () => {
+    const home = tmp("pl-home-");
+    writeFileSync(join(home, "fleet"), "# fleet\nskyforge\n");
+    expect(bare(["check", sshRepo({ hosts: { file: "~/fleet" } })], { HOME: home }).status).toBe(1);
+    const hd = tmp("pl-hostsdir-");
+    mkdirSync(join(hd, "skyforge"));
+    expect(bare(["check", sshRepo({ hosts: { dir: "${FLEET_DIR}" } })], { FLEET_DIR: hd }).status).toBe(1);
+    expect(bare(["check", sshRepo({ hosts: { dir: "${FLEET_DIR}" } })]).status).toBe(0); // unset variable: source skipped
+    const rel = repo({ "plumbline.json": '{"hosts":{"file":"ops/hosts"}}', "ops/hosts": "skyforge\n", "deploy.sh": "ssh skyforge uptime\n" }, { commit: true });
+    expect(bare(["check", rel]).status).toBe(1);
+  });
+  test("names: an inline list for names that are not private", () =>
+    expect(bare(["check", sshRepo({ hosts: { names: ["skyforge"] } })]).status).toBe(1));
+  test("required: no names found stops the run (exit 2) without printing names", () => {
+    const dir = sshRepo({ hosts: { env: "CI_FLEET", required: true } });
+    const r = bare(["check", dir]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("hosts.required is set but no host names were found (looked in $CI_FLEET)");
+    const ok = bare(["check", dir], { CI_FLEET: "skyforge" });
+    expect(ok.status).toBe(1);
+    expect(ok.stdout + ok.stderr).not.toContain("hosts: skyforge");
+  });
+  test("staged uses the configured hosts too", () => {
+    const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "a.sh": "true\n" }, { commit: true });
+    writeFileSync(join(dir, "a.sh"), "true\nssh skyforge uptime\n");
+    spawnSync("git", ["-C", dir, "add", "a.sh"]);
+    expect(bare(["staged", dir, "--block"], { CI_FLEET: "skyforge" }).status).toBe(1);
+  });
+});
+
+test("CLI: a baseline that is a FIFO exits 2 instead of blocking", () => {
+  const dir = repo({ "a.ts": "export const a = 1;\n" }, { commit: true });
+  expect(spawnSync("mkfifo", [join(dir, "fifo.json")]).status).toBe(0);
+  const r = spawnSync(process.execPath, [CLI, "check", dir, "--baseline", join(dir, "fifo.json")], { encoding: "utf8", timeout: 10000 });
+  expect(r.status).toBe(2);
+  expect(r.stderr).toContain("baseline is not a regular file");
+});

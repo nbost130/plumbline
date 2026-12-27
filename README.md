@@ -19,6 +19,7 @@ On npm as `plumline` (the plum is the b). The command answers to both `plumbline
 
 - `tools`: the tools this repo runs. Known today: `config-home`. An empty list turns plumbline off.
 - `baseline`: the accepted-findings file `check` compares against. `--baseline` on the command line wins.
+- `hosts`: where this repo's fleet host names come from (see [Fleet host names](#fleet-host-names)).
 - No file means `config-home` with no baseline. An unknown key or tool, or JSON that does not parse,
   stops the run with exit 2, so a typo never turns a check off quietly.
 
@@ -63,13 +64,13 @@ linter, for example Biome `noProcessEnv`).
 
 ```sh
 # CI: fail on new warn-tier hits
-bunx plumline@0.1.4 check .
+bunx plumline@0.1.5 check .
 # accept today's debt once
-bunx plumline@0.1.4 check . --write-baseline plumbline.baseline.json
+bunx plumline@0.1.5 check . --write-baseline plumbline.baseline.json
 # pre-commit: added lines only; warns, or fails with --block
-bunx plumline@0.1.4 staged . [--block]
+bunx plumline@0.1.5 staged . [--block]
 # write-time guard: JSON hits for the added text of one file
-echo "$text" | bunx plumline@0.1.4 added . src/file.ts
+echo "$text" | bunx plumline@0.1.5 added . src/file.ts
 ```
 
 As a library: `import { check, checkAdded, checkStaged } from "plumline"`.
@@ -99,9 +100,43 @@ string, is not a directive.
 
 ## Fleet host names
 
-H3 matches host names you configure. Nothing is built in. Sources, merged:
+H3 matches host names you configure. Nothing is built in. The standard sources, merged:
 `PLUMBLINE_HOSTS` (comma separated), the file in `PLUMBLINE_HOSTS_FILE` (one name per line), the
 entry names of the directory in `PLUMBLINE_HOSTS_DIR`, and `${XDG_CONFIG_HOME:-~/.config}/plumbline/hosts`.
+
+A repo can add its own sources in `plumbline.json`:
+
+```json
+{
+  "hosts": {
+    "env": "FLEET_HOSTS",
+    "file": "~/.config/fleet/hosts",
+    "dir": "$FLEET_DIR",
+    "names": ["build-1"],
+    "required": true
+  }
+}
+```
+
+- `env`: the name of an environment variable holding names (comma or whitespace separated).
+- `file`: one name per line, `#` comments. `dir`: each entry name is a host name. Both expand `~`,
+  `$VAR` and `${VAR}`; a relative path is from the repo root. A source whose variable is unset is skipped.
+- `names`: an inline list, only for names that are not private (the file is committed).
+- `required`: when no names are found at all, stop with exit 2 instead of running H3 against nothing.
+
+Host names are never printed: the summary line shows only `hosts=<count>`.
+
+Private names usually stay out of the repo, so CI gets them from a secret:
+
+```yaml
+- run: bunx plumline check .
+  env:
+    FLEET_HOSTS: ${{ secrets.FLEET_HOSTS }}
+```
+
+With `"hosts": {"env": "FLEET_HOSTS", "required": true}`, a run where the secret is missing fails
+instead of quietly skipping H3. Pull requests from forks don't receive secrets, so leave `required`
+off in public repos that accept fork PRs.
 
 ## Baseline
 
