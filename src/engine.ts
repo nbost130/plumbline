@@ -195,13 +195,14 @@ export function parseBaseline(json: string): string[] {
 }
 
 /** Runs git and throws unless the exit status is allowed: a failed git call must never read as "no findings". */
-function git(repo: string, args: string[], ok: number[] = [0]): { status: number; stdout: string } {
-  const r = spawnSync("git", ["-C", repo, "-c", "core.quotePath=false", ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
+function git(repo: string, args: string[], ok: number[] = [0], timeoutMs?: number): { status: number; stdout: string } {
+  // timeoutMs bounds a caller that must not stall (the write-time guard); a timeout throws like any git failure.
+  const r = spawnSync("git", ["-C", repo, "-c", "core.quotePath=false", ...args], { encoding: "utf8", maxBuffer: 1 << 30, ...(timeoutMs ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}) });
   if (r.error) throw r.error;
   if (!ok.includes(r.status ?? -1)) throw new Error(`plumbline: git ${args[0]} failed in ${repo} (exit ${r.status}): ${(r.stderr || "").trim().split("\n")[0]}`);
   return { status: r.status ?? -1, stdout: r.stdout };
 }
-const scannable = (f: string) => (CODE.test(f) || ENV_FORMAT.test(f) || CONVENTION_HOME.test(f)) && !TEST.test(f) && !GEN.test(f) && !DOCS.test(f);
+export const scannable = (f: string) => (CODE.test(f) || ENV_FORMAT.test(f) || CONVENTION_HOME.test(f)) && !TEST.test(f) && !GEN.test(f) && !DOCS.test(f);
 const isEnvFormat = (f: string, d: Directives) => ENV_FORMAT.test(f) || basename(f) === "config.env" || d.installedAs.some((x) => x.file === f);
 
 // True when position `at` sits inside a quoted argument of a grep or rg command on this line: there the
@@ -337,10 +338,10 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
 // `index: true` reads the staged content (pre-commit); otherwise the working tree, untracked files
 // included (the write-time guard sees files before they are staged). Only files that `check` would
 // scan contribute, so a directive quoted in a README does nothing.
-export function repoDirectives(repo: string, opts: { index?: boolean; extraDirectives?: string } = {}): Directives {
+export function repoDirectives(repo: string, opts: { index?: boolean; extraDirectives?: string; timeoutMs?: number } = {}): Directives {
   const d = emptyDirectives();
   const where = opts.index ? ["--cached"] : ["--untracked"];
-  const files = git(repo, ["grep", "-z", "-l", "-I", ...where, "-e", "plumbline:"], [0, 1]).stdout.split("\0").filter(Boolean).filter(scannable);
+  const files = git(repo, ["grep", "-z", "-l", "-I", ...where, "-e", "plumbline:"], [0, 1], opts.timeoutMs).stdout.split("\0").filter(Boolean).filter(scannable);
   for (const f of files) {
     const text = opts.index ? git(repo, ["show", `:${f}`]).stdout : (() => { const p = join(repo, f); return lstatSync(p).isFile() ? readFileSync(p, "utf8") : ""; })();
     parseDirectives(f, text, d);
@@ -358,7 +359,12 @@ export function checkAdded(file: string, text: string, opts: { directives?: Dire
   if (!scannable(file)) return [];
   const base = opts.directives ?? emptyDirectives();
   const own = parseDirectives(file, text, emptyDirectives());          // a new file can declare itself
-  const d: Directives = { ...base, registries: new Set([...base.registries, ...own.registries]), installedAs: [...base.installedAs, ...own.installedAs] };
+  const d: Directives = {
+    homes: new Set([...base.homes, ...own.homes]),
+    registries: new Set([...base.registries, ...own.registries]),
+    binds: [...base.binds, ...own.binds],
+    installedAs: [...base.installedAs, ...own.installedAs],
+  };
   return warnHits(file, text, d, lineRules(opts.hosts ?? fleetHosts()), { registry: opts.registry });
 }
 

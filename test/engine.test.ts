@@ -356,3 +356,16 @@ describe("plumbline.json", () => {
     expect(JSON.parse(r.stdout)).toEqual([]);
   });
 });
+
+describe("write-time guard support (v0.1.3)", () => {
+  test("a bind declared in the added text applies to that same text", () => {
+    const text = "# plumbline: bind VERIFY_MODE --verify-mode\nagent --verify-mode warn\n";
+    expect(rules(added("bin/run.sh", text))).toEqual(["D1a-bound-flag-literal"]);
+  });
+  test("repoDirectives honours a timeout and throws instead of stalling", () => {
+    const dir = repo({ "a.ts": "// plumbline: registry\n" });
+    expect(repoDirectives(dir).registries.has("a.ts")).toBe(true);
+    expect(() => repoDirectives(dir, { timeoutMs: 1 })).toThrow();
+  });
+});
+
