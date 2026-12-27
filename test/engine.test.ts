@@ -34,6 +34,13 @@ describe("H1 home paths", () => {
     expect(added("src/a.ts", 'const p = "/Users/Shared/x";')).toEqual([]);
     expect(added("src/a.ts", "const p = `${process.env.HOME}/dev/x`;")).toEqual([]);
   });
+  test("lowercase /users/... is an API route, not a home; placeholders pass in any case", () => {
+    expect(added("src/a.ts", 'const r = await api.get("/users/me");')).toEqual([]);
+    expect(added("src/a.ts", 'const u = `${base}/users/by/username/${name}`;')).toEqual([]);
+    expect(added("src/a.ts", 'const p = "/home/Runner/work";')).toEqual([]);
+    expect(added("src/a.ts", 'const p = "/Users/YOUR_USER/x";')).toEqual([]);
+    expect(lits(added("src/a.ts", 'const p = "/home/alice/x";'))).toEqual(["/home/alice"]);
+  });
 });
 
 describe("H2 private IPs", () => {

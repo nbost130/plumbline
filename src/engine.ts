@@ -105,7 +105,9 @@ export function lineRules(hosts: string[]): LineRule[] {
   // A configured host as a whole token: after user@ or //, or as the target of ssh/mosh.
   const fleet = hostAlt ? `|(?:(?<=@)|(?<=\\/\\/)|(?<=\\b(?:ssh|mosh)\\s+(?:-[A-Za-z]+\\s+)*))(?:${hostAlt})(?:\\.local)?(?![\\w-])(?!\\.ts\\b)` : "";
   return [
-    { rule: "H1-home-path", re: /(?<![\w$.{])\/(?:Users|home)\/(?!(?:YOUR_USER|runner|linuxbrew|user|example|Shared)\b|<)[A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9_-]/gi },
+    // The directory is case-sensitive (/Users, /home): lowercase /users/me is an API route, not a home.
+    // The name after it is any case, and the placeholder names are matched without regard to case.
+    { rule: "H1-home-path", re: /(?<![\w$.{])\/(?:Users|home)\/(?!<)[A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9_-]/g, keep: (l) => !/^\/(?:Users|home)\/(?:your_user|runner|linuxbrew|user|example|shared)(?![A-Za-z0-9_-])/i.test(l) },
     // Not followed by another digit or octet, or by a CIDR suffix (/8, /24); a URL path is still a hit.
     { rule: "H2-private-ip", re: /(?<![\d.\w])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d|\/(?:3[0-2]|[12]?\d)(?![\w.-]))/g, keep: validIp },
     { rule: "H2-private-ip", re: /(?<=\/\/|@)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d)/g, keep: validIp },
