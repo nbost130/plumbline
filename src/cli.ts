@@ -13,6 +13,8 @@
 // Exit codes: 0 clean (or warn-only staged), 1 new warn-tier hits, 2 usage error or the check could not run.
 // Terminal output names rule, file, line and the matched value only; source lines appear only in --json
 // and `added` output, which go to local consumers, so a CI log never carries a neighbouring secret.
+// Configured fleet host names are private: `check` and `staged` print each one as <host>, case-insensitively,
+// in literals and paths alike, because CI log masking covers only a secret's whole value, not one name in it.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { check, checkAdded, checkStaged, newSinceBaseline, parseBaseline, repoDirectives, isRegistryText, readRegularFile, type Hit } from "./engine";
 import { loadRepoConfig, resolveHosts, ConfigError } from "./config";
@@ -44,6 +46,14 @@ function parseArgs(args: string[]) {
 }
 const where = (h: Hit) => `${h.file}:${h.line}`;
 
+/** Replaces each configured host name with <host>, case-insensitively, where it is not part of a longer word. */
+function hostMasker(hosts: string[]): (s: string) => string {
+  const names = [...new Set(hosts.filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!names.length) return (s) => s;
+  const re = new RegExp(`(?<![A-Za-z0-9])(?:${names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![A-Za-z0-9])`, "gi");
+  return (s) => s.replace(re, "<host>");
+}
+
 function main(argv: string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === "--version" || cmd === "version") { console.log(pkg.version); return 0; }
@@ -56,6 +66,9 @@ function main(argv: string[]): number {
   const cfg = loadRepoConfig(repo);
   const on = cfg.tools.includes("config-home");
   const hosts = on ? resolveHosts(cfg, repo) : [];
+  const mask = hostMasker(hosts);
+  const out = (s: string) => console.log(mask(s));
+  const err = (s: string) => console.error(mask(s));
 
   if (cmd === "check") {
     if (!on) { console.log(`plumbline check: ${repo}  no tools enabled in ${cfg.source}`); return 0; }
@@ -71,23 +84,23 @@ function main(argv: string[]): number {
     const hits = base ? newSinceBaseline(r.hits, parseBaseline(readRegularFile(base, "baseline"))) : r.hits;
     const warn = hits.filter((h) => h.tier === "warn");
     if (flags.has("--json")) {
-      console.log(JSON.stringify({ repo, files: r.files, homes: r.homes, hits }, null, 1));
+      out(JSON.stringify({ repo, files: r.files, homes: r.homes, hits }, null, 1));
       return warn.length ? 1 : 0;
     }
     const by = new Map<string, Hit[]>();
     for (const h of hits) by.set(h.rule, [...(by.get(h.rule) ?? []), h]);
-    console.log(`plumbline check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}  hosts=${hosts.length}${base ? "  (new since baseline)" : ""}`);
-    for (const [rule, hs] of [...by].sort()) console.log(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
-    for (const h of warn) console.log(`  NEW ${h.rule} ${where(h)}  ${h.literal}`);
-    if (warn.length) console.log(FIX_HINT);
+    out(`plumbline check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}  hosts=${hosts.length}${base ? "  (new since baseline)" : ""}`);
+    for (const [rule, hs] of [...by].sort()) out(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
+    for (const h of warn) out(`  NEW ${h.rule} ${where(h)}  ${h.literal}`);
+    if (warn.length) out(FIX_HINT);
     return warn.length ? 1 : 0;
   }
 
   if (cmd === "staged") {
     if (!on) return 0;
     const hs = checkStaged(repo, { extraDirectives, hosts });
-    for (const h of hs) console.error(`plumbline: ${h.rule} ${where(h)}: ${h.literal}`);
-    if (hs.length) console.error(`plumbline: ${hs.length} hard-coded value(s) added.\n${FIX_HINT}`);
+    for (const h of hs) err(`plumbline: ${h.rule} ${where(h)}: ${h.literal}`);
+    if (hs.length) err(`plumbline: ${hs.length} hard-coded value(s) added.\n${FIX_HINT}`);
     return hs.length && flags.has("--block") ? 1 : 0;
   }
 

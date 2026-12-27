@@ -69,13 +69,13 @@ linter, for example Biome `noProcessEnv`).
 
 ```sh
 # CI: fail on new warn-tier hits
-bunx plumline@0.1.5 check .
+bunx plumline@0.1.6 check .
 # accept today's debt once
-bunx plumline@0.1.5 check . --write-baseline plumbline.baseline.json
+bunx plumline@0.1.6 check . --write-baseline plumbline.baseline.json
 # pre-commit: added lines only; warns, or fails with --block
-bunx plumline@0.1.5 staged . [--block]
+bunx plumline@0.1.6 staged . [--block]
 # write-time guard: JSON hits for the added text of one file
-echo "$text" | bunx plumline@0.1.5 added . src/file.ts
+echo "$text" | bunx plumline@0.1.6 added . src/file.ts
 ```
 
 As a library: `import { check, checkAdded, checkStaged } from "plumline"`.
@@ -129,7 +129,10 @@ A repo can add its own sources in `plumbline.json`:
 - `names`: an inline list, only for names that are not private (the file is committed).
 - `required`: when no names are found at all, stop with exit 2 instead of running H3 against nothing.
 
-Host names are never printed: the summary line shows only `hosts=<count>`.
+Host names are never printed. The summary line shows only `hosts=<count>`, and `check` (including
+`--json`) and `staged` print every configured name as `<host>`, case-insensitively, in matched values
+and file paths alike. CI log masking would not cover them: it hides a secret's whole value, not one
+name inside a comma-separated list.
 
 Private names usually stay out of the repo, so CI gets them from a secret:
 

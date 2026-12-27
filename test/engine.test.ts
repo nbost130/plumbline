@@ -450,3 +450,37 @@ test("CLI: a baseline that is a FIFO exits 2 instead of blocking", () => {
   expect(r.status).toBe(2);
   expect(r.stderr).toContain("baseline is not a regular file");
 });
+
+describe("host names never reach terminal output (v0.1.6)", () => {
+  const run = (args: string[], env: Record<string, string>) =>
+    spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent", ...env } });
+  const files = { "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "ops/skyforge-deploy.sh": "ssh SkyForge uptime\n" };
+  test("check: literal and path are masked, case-insensitively; the exit code is unchanged", () => {
+    const dir = repo(files, { commit: true });
+    const r = run(["check", dir], { CI_FLEET: "skyforge,other" });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("H3-fleet-host ops/<host>-deploy.sh:1");
+    expect((r.stdout + r.stderr).toLowerCase()).not.toContain("skyforge");
+  });
+  test("check --json is masked too", () => {
+    const dir = repo(files, { commit: true });
+    const r = run(["check", dir, "--json"], { CI_FLEET: "skyforge" });
+    expect(r.status).toBe(1);
+    expect(JSON.parse(r.stdout).hits.length).toBeGreaterThan(0);
+    expect(r.stdout.toLowerCase()).not.toContain("skyforge");
+  });
+  test("staged is masked", () => {
+    const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "a.sh": "true\n" }, { commit: true });
+    writeFileSync(join(dir, "a.sh"), "true\nssh skyforge uptime\n");
+    spawnSync("git", ["-C", dir, "add", "a.sh"]);
+    const r = run(["staged", dir], { CI_FLEET: "skyforge" });
+    expect(r.stderr).toContain("H3-fleet-host");
+    expect(r.stderr.toLowerCase()).not.toContain("skyforge");
+  });
+  test("a name inside a longer word is left alone", () => {
+    const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "macos-notes.sh": "ssh mac uptime\n" }, { commit: true });
+    const r = run(["check", dir], { CI_FLEET: "mac" });
+    expect(r.stdout).toContain("macos-notes.sh");
+    expect(r.stdout).toContain("<host>");
+  });
+});
