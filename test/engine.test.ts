@@ -403,7 +403,8 @@ describe("plumbline.json hosts (v0.1.5)", () => {
     expect(() => parseRepoConfig('{"hosts":{"envv":"X"}}')).toThrow(/unknown key "hosts.envv"/);
     expect(() => parseRepoConfig('{"hosts":{"env":"not a name"}}')).toThrow(/environment variable name/);
     expect(() => parseRepoConfig('{"hosts":{"names":["bad name"]}}')).toThrow(/host names/);
-    expect(() => parseRepoConfig('{"hosts":{"required":"yes"}}')).toThrow(/true or false/);
+    expect(() => parseRepoConfig('{"hosts":{"required":"yes"}}')).toThrow(/true, false or "ci"/);
+    expect(parseRepoConfig('{"hosts":{"required":"ci"}}').hosts).toEqual({ required: "ci" });
   });
   test("env: a named variable supplies the names (the CI-secret case)", () => {
     const dir = sshRepo({ hosts: { env: "CI_FLEET" } });
@@ -434,6 +435,21 @@ describe("plumbline.json hosts (v0.1.5)", () => {
     const ok = bare(["check", dir], { CI_FLEET: "skyforge" });
     expect(ok.status).toBe(1);
     expect(ok.stdout + ok.stderr).not.toContain("hosts: skyforge");
+  });
+  test('required "ci": stops only when $CI is set (not "false" or "0")', () => {
+    const dir = sshRepo({ hosts: { env: "CI_FLEET", required: "ci" } });
+    expect(bare(["check", dir]).status).toBe(0);
+    expect(bare(["check", dir], { CI: "false" }).status).toBe(0);
+    expect(bare(["check", dir], { CI: "0" }).status).toBe(0);
+    const ci = bare(["check", dir], { CI: "true" });
+    expect(ci.status).toBe(2);
+    expect(ci.stderr).toContain("hosts.required is set but no host names were found");
+    expect(bare(["check", dir], { CI: "true", CI_FLEET: "skyforge" }).status).toBe(1);
+    const staged = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET","required":"ci"}}', "a.sh": "true\n" }, { commit: true });
+    writeFileSync(join(staged, "a.sh"), "true\necho ok\n");
+    spawnSync("git", ["-C", staged, "add", "a.sh"]);
+    expect(bare(["staged", staged, "--block"]).status).toBe(0);
+    expect(bare(["staged", staged, "--block"], { CI: "1" }).status).toBe(2);
   });
   test("staged uses the configured hosts too", () => {
     const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "a.sh": "true\n" }, { commit: true });

@@ -69,13 +69,13 @@ linter, for example Biome `noProcessEnv`).
 
 ```sh
 # CI: fail on new warn-tier hits
-bunx plumline@0.1.6 check .
+bunx plumline@0.1.7 check .
 # accept today's debt once
-bunx plumline@0.1.6 check . --write-baseline plumbline.baseline.json
+bunx plumline@0.1.7 check . --write-baseline plumbline.baseline.json
 # pre-commit: added lines only; warns, or fails with --block
-bunx plumline@0.1.6 staged . [--block]
+bunx plumline@0.1.7 staged . [--block]
 # write-time guard: JSON hits for the added text of one file
-echo "$text" | bunx plumline@0.1.6 added . src/file.ts
+echo "$text" | bunx plumline@0.1.7 added . src/file.ts
 ```
 
 As a library: `import { check, checkAdded, checkStaged } from "plumline"`.
@@ -127,7 +127,9 @@ A repo can add its own sources in `plumbline.json`:
 - `file`: one name per line, `#` comments. `dir`: each entry name is a host name. Both expand `~`,
   `$VAR` and `${VAR}`; a relative path is from the repo root. A source whose variable is unset is skipped.
 - `names`: an inline list, only for names that are not private (the file is committed).
-- `required`: when no names are found at all, stop with exit 2 instead of running H3 against nothing.
+- `required`: `true` stops with exit 2 when no names are found at all, instead of running H3 against
+  nothing. `"ci"` does the same only when `$CI` is set (and not `false` or `0`), so CI fails loudly
+  while a local commit on a machine without a host list still runs.
 
 Host names are never printed. The summary line shows only `hosts=<count>`, and `check` (including
 `--json`) and `staged` print every configured name as `<host>`, case-insensitively, in matched values
@@ -142,8 +144,8 @@ Private names usually stay out of the repo, so CI gets them from a secret:
     FLEET_HOSTS: ${{ secrets.FLEET_HOSTS }}
 ```
 
-With `"hosts": {"env": "FLEET_HOSTS", "required": true}`, a run where the secret is missing fails
-instead of quietly skipping H3. Pull requests from forks don't receive secrets, so leave `required`
+With `"hosts": {"env": "FLEET_HOSTS", "required": "ci"}`, a CI run where the secret is missing fails
+instead of quietly skipping H3, and pre-commit hooks keep working on machines without the list. Pull requests from forks don't receive secrets, so leave `required`
 off in public repos that accept fork PRs.
 
 ## Baseline

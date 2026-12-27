@@ -10,7 +10,8 @@
 //   env       the name of an environment variable holding names (comma or whitespace separated), e.g. a CI secret
 //   file      one name per line, # comments; `~`, $VAR and ${VAR} expand; a relative path is from the repo root
 //   dir       the directory's entry names are host names; expands like `file`
-//   required  true: stop (exit 2) when no host names were found, so a CI run without them fails loudly
+//   required  true: stop (exit 2) when no host names were found, so a CI run without them fails loudly;
+//             "ci": the same, but only when $CI is set (not "false" or "0"), so local runs without a host list still pass
 // Host names are never printed; the summary line shows only how many were loaded.
 //
 // No file means the defaults below. A file that does not parse or has an unknown key or tool stops
@@ -29,7 +30,7 @@ export interface HostsConfig {
   env?: string;
   file?: string;
   dir?: string;
-  required?: boolean;
+  required?: boolean | "ci";
 }
 
 export interface RepoConfig {
@@ -88,7 +89,7 @@ function parseHosts(v: unknown, source: string): HostsConfig {
       if (typeof x !== "string" || !x.trim()) throw new ConfigError(`${source}: "hosts.${k}" must be a non-empty path`);
       h[k] = x;
     } else if (k === "required") {
-      if (typeof x !== "boolean") throw new ConfigError(`${source}: "hosts.required" must be true or false`);
+      if (typeof x !== "boolean" && x !== "ci") throw new ConfigError(`${source}: "hosts.required" must be true, false or "ci"`);
       h.required = x;
     } else throw new ConfigError(`${source}: unknown key "hosts.${k}" (known: names, env, file, dir, required)`);
   }
@@ -120,7 +121,8 @@ export function resolveHosts(cfg: RepoConfig, repo: string, env: NodeJS.ProcessE
   const dir = h.dir ? expandPath(h.dir, repo, env) : null;
   if (file) for (const n of fleetHosts({ ...NOWHERE, PLUMBLINE_HOSTS_FILE: file })) names.add(n);
   if (dir) for (const n of fleetHosts({ ...NOWHERE, PLUMBLINE_HOSTS_DIR: dir })) names.add(n);
-  if (h.required && names.size === 0) {
+  const inCi = !!env.CI && env.CI !== "false" && env.CI !== "0";
+  if ((h.required === true || (h.required === "ci" && inCi)) && names.size === 0) {
     const from = [h.env && `$${h.env}`, h.file, h.dir, h.names && "names"].filter(Boolean).join(", ") || "the standard sources";
     throw new ConfigError(`${cfg.source ?? CONFIG_FILE}: hosts.required is set but no host names were found (looked in ${from})`);
   }
