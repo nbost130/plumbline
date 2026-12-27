@@ -126,10 +126,29 @@ A repo can add its own sources in `plumbline.json`:
 - `env`: the name of an environment variable holding names (comma or whitespace separated).
 - `file`: one name per line, `#` comments. `dir`: each entry name is a host name. Both expand `~`,
   `$VAR` and `${VAR}`; a relative path is from the repo root. A source whose variable is unset is skipped.
+- `table`: with `file`, read the file as TOML (`.toml`) or JSON (`.json`) and take the keys of this table
+  (a dotted path such as `hosts` or `fleet.hosts`) as the names. An existing host registry stays the one
+  home for the list. A missing file gives no names; a file without the table stops the run (exit 2).
 - `names`: an inline list, only for names that are not private (the file is committed).
 - `required`: `true` stops with exit 2 when no names are found at all, instead of running H3 against
   nothing. `"ci"` does the same only when `$CI` is set (and not `false` or `0`), so CI fails loudly
   while a local commit on a machine without a host list still runs.
+
+### Your own host list
+
+Where your host list lives differs per person, so it doesn't belong in a committed repo file. Point
+plumbline at it once, in `${XDG_CONFIG_HOME:-~/.config}/plumbline/config.json` (or the file named by
+`PLUMBLINE_CONFIG`):
+
+```json
+{ "hosts": { "file": "~/.config/fleet/fleet.toml", "table": "hosts" } }
+```
+
+It takes the same keys as the repo's `hosts` block except `required`, which stays the repo's call.
+A relative path is from the config file's own directory. Every repo you check then sees your names, in
+every process: terminal, editor, agents and git hooks alike, because nothing depends on an environment
+variable reaching them. A missing default file is fine; a `PLUMBLINE_CONFIG` that names a missing file,
+or a config that does not parse, stops the run (exit 2).
 
 Host names are never printed. The summary line shows only `hosts=<count>`, and `check` (including
 `--json`) and `staged` print every configured name as `<host>`, case-insensitively, in matched values

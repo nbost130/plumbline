@@ -451,6 +451,51 @@ describe("plumbline.json hosts (v0.1.5)", () => {
     expect(bare(["staged", staged, "--block"]).status).toBe(0);
     expect(bare(["staged", staged, "--block"], { CI: "1" }).status).toBe(2);
   });
+  test("table: the keys of a TOML or JSON table are the names", () => {
+    const home = tmp("pl-reg-");
+    writeFileSync(join(home, "fleet.toml"), '[fleet]\nname = "x"\n[hosts.skyforge]\nssh = "a"\n[hosts.other]\nssh = "b"\n');
+    writeFileSync(join(home, "fleet.json"), '{"fleet":{"hosts":{"skyforge":{}}}}');
+    const r = bare(["check", sshRepo({ hosts: { file: "~/fleet.toml", table: "hosts" } })], { HOME: home });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("hosts=2");
+    expect(bare(["check", sshRepo({ hosts: { file: "~/fleet.json", table: "fleet.hosts" } })], { HOME: home }).status).toBe(1);
+    expect(bare(["check", sshRepo({ hosts: { file: "~/missing.toml", table: "hosts" } })], { HOME: home }).status).toBe(0); // no file: no names
+    const bad = bare(["check", sshRepo({ hosts: { file: "~/fleet.toml", table: "nodes" } })], { HOME: home });
+    expect(bad.status).toBe(2);
+    expect(bad.stderr).toContain('has no table "nodes"');
+    expect(() => parseRepoConfig('{"hosts":{"table":"hosts"}}')).toThrow(/needs "hosts.file"/);
+    expect(() => parseRepoConfig('{"hosts":{"file":"h.txt","table":"hosts"}}')).toThrow(/\.toml or \.json/);
+    expect(() => parseRepoConfig('{"hosts":{"file":"h.toml","table":"a..b"}}')).toThrow(/dotted path/);
+  });
+  test("user config: each user points at their own host list", () => {
+    const home = tmp("pl-user-");
+    mkdirSync(join(home, ".config", "plumbline"), { recursive: true });
+    mkdirSync(join(home, "reg"));
+    writeFileSync(join(home, "reg", "fleet.toml"), "[hosts.skyforge]\n");
+    writeFileSync(join(home, ".config", "plumbline", "config.json"), JSON.stringify({ hosts: { file: "~/reg/fleet.toml", table: "hosts" } }));
+    const dir = sshRepo({ hosts: { required: "ci" } });
+    const r = bare(["check", dir], { HOME: home, XDG_CONFIG_HOME: "", CI: "true" });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("hosts=1");
+    expect(r.stdout + r.stderr).not.toMatch(/skyforge/i);
+    // XDG_CONFIG_HOME moves the default file; PLUMBLINE_CONFIG names one directly, relative paths from its directory.
+    mkdirSync(join(home, "xdg", "plumbline"), { recursive: true });
+    writeFileSync(join(home, "xdg", "plumbline", "config.json"), JSON.stringify({ hosts: { file: "~/reg/fleet.toml", table: "hosts" } }));
+    expect(bare(["check", dir], { HOME: home, XDG_CONFIG_HOME: join(home, "xdg") }).status).toBe(1);
+    expect(bare(["check", dir], { HOME: home, XDG_CONFIG_HOME: join(home, "empty") }).status).toBe(0);
+    writeFileSync(join(home, "reg", "plumbline.json"), JSON.stringify({ hosts: { file: "fleet.toml", table: "hosts" } }));
+    expect(bare(["check", dir], { PLUMBLINE_CONFIG: join(home, "reg", "plumbline.json") }).status).toBe(1);
+    const missing = bare(["check", dir], { PLUMBLINE_CONFIG: join(home, "nope.json") });
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain("does not exist");
+    writeFileSync(join(home, "reg", "bad.json"), JSON.stringify({ hosts: { required: true } }));
+    expect(bare(["check", dir], { PLUMBLINE_CONFIG: join(home, "reg", "bad.json") }).stderr).toContain('unknown key "hosts.required"');
+    writeFileSync(join(home, "reg", "typo.json"), JSON.stringify({ host: {} }));
+    expect(bare(["check", dir], { PLUMBLINE_CONFIG: join(home, "reg", "typo.json") }).status).toBe(2);
+    expect(spawnSync("mkfifo", [join(home, "reg", "fifo.json")]).status).toBe(0);
+    const fifo = spawnSync(process.execPath, [CLI, "check", dir], { encoding: "utf8", timeout: 10000, env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", PLUMBLINE_CONFIG: join(home, "reg", "fifo.json") } });
+    expect(fifo.status).toBe(2);
+  });
   test("staged uses the configured hosts too", () => {
     const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "a.sh": "true\n" }, { commit: true });
     writeFileSync(join(dir, "a.sh"), "true\nssh skyforge uptime\n");
