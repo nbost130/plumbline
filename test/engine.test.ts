@@ -1,0 +1,238 @@
+import { describe, expect, test, afterAll } from "bun:test";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { check, checkAdded, checkStaged, fleetHosts, parseDirectives, emptyDirectives, repoDirectives, newSinceBaseline, parseBaseline } from "../src/engine";
+
+const HOSTS = ["skyforge"]; // a made-up fleet host name
+const CLI = join(import.meta.dir, "..", "src", "cli.ts");
+const dirs: string[] = [];
+afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+const tmp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
+const g = (dir: string, ...a: string[]) => spawnSync("git", ["-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=t", ...a], { encoding: "utf8" });
+const write = (dir: string, files: Record<string, string>) => { for (const [f, t] of Object.entries(files)) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), t); } };
+function repo(files: Record<string, string>, opts: { commit?: boolean } = {}): string {
+  const dir = tmp("config-home-test-");
+  g(dir, "init", "-q", "-b", "main");
+  write(dir, files);
+  g(dir, "add", "-A");
+  if (opts.commit) g(dir, "commit", "-qm", "init");
+  return dir;
+}
+const rules = (hs: { rule: string }[]) => hs.map((h) => h.rule).sort();
+const lits = (hs: { literal: string }[]) => hs.map((h) => h.literal);
+const cli = (args: string[], input?: string) => spawnSync("bun", [CLI, ...args], { encoding: "utf8", input, env: { ...process.env, CONFIG_HOME_HOSTS: HOSTS.join(","), XDG_CONFIG_HOME: "/nonexistent" } });
+const added = (file: string, text: string, d = emptyDirectives()) => checkAdded(file, text, { hosts: HOSTS, directives: d });
+
+describe("H1 home paths", () => {
+  test("flags a user's home, any case; placeholders and env reads pass", () => {
+    expect(lits(added("src/a.ts", 'const p = "/Users/alice/dev/x";'))).toEqual(["/Users/alice"]);
+    expect(lits(added("src/a.ts", 'const p = "/Users/Alice/x";'))).toEqual(["/Users/Alice"]);
+    expect(added("src/a.ts", 'const p = "/home/runner/work";')).toEqual([]);
+    expect(added("src/a.ts", 'const p = "/Users/Shared/x";')).toEqual([]);
+    expect(added("src/a.ts", "const p = `${process.env.HOME}/dev/x`;")).toEqual([]);
+  });
+});
+
+describe("H2 private IPs", () => {
+  test("flags private and tailnet IPs, with a URL path too", () => {
+    expect(lits(added("src/a.ts", 'const u = "http://100.88.1.2:3003";'))).toEqual(["100.88.1.2"]);
+    expect(lits(added("bin/run", "curl http://10.20.0.1/health"))).toEqual(["10.20.0.1"]);
+  });
+  test("a generic probe address passes and does not hide a real one later on the line", () => {
+    expect(added("src/a.ts", 'const probe = "100.100.100.100";')).toEqual([]);
+    expect(lits(added("src/a.ts", 'const a = ["10.0.0.1", "10.20.30.40"];'))).toEqual(["10.20.30.40"]);
+  });
+  test("CIDR ranges and invalid octets pass", () => {
+    expect(added("src/a.ts", 'const allow = ["10.20.0.0/16", "192.168.4.0/24"];')).toEqual([]);
+    expect(added("src/a.ts", 'const v = "10.999.1.1";')).toEqual([]);
+  });
+});
+
+describe("H3 fleet hosts", () => {
+  test("flags a tailnet name and a configured host as a whole token", () => {
+    expect(rules(added("src/a.ts", 'fetch("http://box.tail1234.ts.net/x")'))).toEqual(["H3-fleet-host"]);
+    expect(rules(added("src/a.ts", 'run("deploy@skyforge")'))).toEqual(["H3-fleet-host"]);
+    expect(rules(added("bin/sync", "ssh -t skyforge uptime"))).toEqual(["H3-fleet-host"]);
+  });
+  test("a different name that starts with the host passes, and so does an unconfigured host", () => {
+    expect(added("src/a.ts", 'run("deploy@skyforge-staging")')).toEqual([]);
+    expect(checkAdded("src/a.ts", 'run("deploy@skyforge")', { hosts: [] })).toEqual([]);
+  });
+});
+
+describe("what is not checked", () => {
+  test("comments, tests, docs and env-format files", () => {
+    expect(added("src/a.ts", '// was "/Users/alice/x"')).toEqual([]);
+    expect(added("src/a.test.ts", 'const p = "/Users/alice/x";')).toEqual([]);
+    expect(added("docs/setup.md", "/Users/alice/x")).toEqual([]);
+    expect(added("config.env", "BRIDGE_IP=10.20.0.1")).toEqual([]);
+  });
+  test("a URL inside a multi-line template string is code, not a comment", () => {
+    expect(lits(added("src/a.ts", "const t = `\n  see http://10.20.0.9/x\n`;"))).toEqual(["10.20.0.9"]);
+  });
+});
+
+describe("directives", () => {
+  test("every form parses, including a block comment", () => {
+    const d = emptyDirectives();
+    parseDirectives("a.ts", "// config-home: home\n", d);
+    parseDirectives("loader.ts", "/* config-home: home config.json */\n", d);
+    parseDirectives("known.ts", "// config-home: registry\n", d);
+    parseDirectives("config.env", "# config-home: bind VERIFY_MODE --verify-mode\n# config-home: installed-as /etc/app/config.env\n", d);
+    expect([...d.homes].sort()).toEqual(["a.ts", "config.json"]);
+    expect([...d.registries]).toEqual(["known.ts"]);
+    expect(d.binds).toEqual([{ key: "VERIFY_MODE", flag: "--verify-mode", at: "config.env" }]);
+    expect(d.installedAs).toEqual([{ path: "/etc/app/config.env", file: "config.env" }]);
+  });
+  test("prose that explains a directive, or a directive inside a string, is not one", () => {
+    const d = emptyDirectives();
+    parseDirectives("e.ts", "//   config-home: registry   a table of host values\n//   config-home: home [path]   a home\n", d);
+    parseDirectives("t.ts", "const doc = `\n// config-home: registry\n`;\n", d);
+    parseDirectives("s.ts", "// config-home: registry */\n", d);
+    expect(d.registries.size + d.homes.size).toBe(0);
+    expect(lits(added("t.ts", 'const doc = `\n// config-home: registry\n`;\nconst ip = "10.20.0.1";'))).toEqual(["10.20.0.1"]);
+  });
+  test("a registry may hold host values, whether the marker is in the new text or already in the file", () => {
+    expect(added("fleet/known.ts", '// config-home: registry\nexport const h = "10.20.0.1";')).toEqual([]);
+    const d = emptyDirectives(); d.registries.add("fleet/known.ts");
+    expect(added("fleet/known.ts", 'export const h2 = "10.20.0.2";', d)).toEqual([]);
+  });
+  test("repoDirectives attributes each directive to its file, and ignores docs", () => {
+    const dir = repo({ "config.env": "# config-home: installed-as /etc/app/config.env\n", "README.md": "# config-home: bind K --kflag\n" });
+    const d = repoDirectives(dir);
+    expect(d.installedAs).toEqual([{ path: "/etc/app/config.env", file: "config.env" }]);
+    expect(d.binds).toEqual([]);
+  });
+  test("an installed-as file is exempt in every mode", () => {
+    const dir = repo({ "host/app.conf": "# config-home: installed-as /etc/app/app.conf\nBRIDGE=10.20.0.1\n" });
+    const d = repoDirectives(dir);
+    expect(checkAdded("host/app.conf", "BRIDGE=10.20.0.1", { hosts: HOSTS, directives: d })).toEqual([]);
+    expect(checkStaged(dir, { hosts: HOSTS })).toEqual([]);
+    expect(check(dir, { hosts: HOSTS }).hits.filter((h) => h.tier === "warn")).toEqual([]);
+  });
+});
+
+describe("D1a bound flags", () => {
+  const d = parseDirectives("config.env", "# config-home: bind VERIFY_MODE --verify-mode\n# config-home: bind BIND_IP --ip\n", emptyDirectives());
+  test("the trigger case flags a literal in a unit and passes the $VAR forms", () => {
+    expect(rules(added("systemd/agent.service", "ExecStart=/usr/bin/agent start --verify-mode warn", d))).toEqual(["D1a-bound-flag-literal"]);
+    expect(added("systemd/agent.service", "ExecStart=/usr/bin/agent start --verify-mode ${VERIFY_MODE}", d)).toEqual([]);
+    expect(added("bin/slot", 'exec agent --verify-mode "$6"', d)).toEqual([]);
+    expect(added("systemd/agent.service", "ExecStart=/usr/bin/agent start --verify-mode warn")).toEqual([]); // no bind
+  });
+  test("uppercase, tab, =, a short flag and argument arrays are all literals", () => {
+    for (const t of ["agent --verify-mode WARN", "agent --verify-mode\twarn", "agent --verify-mode=warn", "agent --ip 0.0.0.0", 'spawn("agent", ["--verify-mode", "warn"])'])
+      expect([t, rules(added("src/run.ts", t, d))]).toEqual([t, ["D1a-bound-flag-literal"]]);
+  });
+  test("a flag inside one quoted string is a pattern being matched, not a value being passed", () => {
+    expect(added("ops/apply.sh", "pgrep -af agent | grep -Fq -- '--verify-mode warn'", d)).toEqual([]);
+    expect(rules(added("ops/apply.sh", "sh -c 'exec agent --verify-mode warn'", d))).toEqual(["D1a-bound-flag-literal"]);
+  });
+});
+
+describe("repo check", () => {
+  const files = {
+    "src/config.ts": 'export const redisHost = process.env.REDIS_HOST ?? "localhost";\n',
+    "src/worker.ts": 'const host = process.env.REDIS_HOST ?? "localhost";\nconst url = "http://100.88.1.2:3003";\nconst SYNC_TIMEOUT = 30000;\n',
+    "src/other.ts": 'const h = process.env.REDIS_HOST ?? "localhost";\nconst k = process.env.UNDECLARED_KEY;\n',
+    ".env.example": "REDIS_HOST=localhost\nDEAD_KEY=1\nPOLL_INTERVAL=5\n",
+    "src/worker.test.ts": 'const p = "/Users/alice/x";\n',
+  };
+  test("finds each rule in the right tier", () => {
+    const got = rules(check(repo(files), { hosts: HOSTS }).hits);
+    expect(got.filter((x) => x === "D1c-default-multi-home").length).toBe(3); // every site of the repeated default, the home included
+    for (const r of ["H2-private-ip", "D2-tunable-outside-home", "K-declared-unread", "K-read-undeclared", "N-unitless-key"]) expect(got).toContain(r);
+    expect(got).not.toContain("H1-home-path"); // only in a test file
+  });
+  test("a large source file is scanned; a symlink out of the repo is not followed", () => {
+    const outside = tmp("config-home-outside-");
+    writeFileSync(join(outside, "secret.ts"), 'const marker = "10.20.0.77";\n');
+    const dir = repo({ "src/big.ts": "x;\n".repeat(200_000) + 'const ip = "10.20.0.5";\n' });
+    symlinkSync(join(outside, "secret.ts"), join(dir, "src/link.ts"));
+    g(dir, "add", "src/link.ts");
+    expect(lits(check(dir, { hosts: HOSTS }).hits)).toEqual(["10.20.0.5"]);
+  });
+  test("a directory that is not a repo is an error, not a clean result", () => {
+    expect(() => check(tmp("config-home-norepo-"), { hosts: HOSTS })).toThrow();
+  });
+});
+
+describe("baseline", () => {
+  test("a second identical copy of a baselined line is new", () => {
+    const dir = repo({ "src/a.ts": 'const ip = "10.20.0.1";\n' });
+    const base = check(dir, { hosts: HOSTS }).hits.map((h) => h.fp);
+    write(dir, { "src/a.ts": 'const ip = "10.20.0.1";\nconst ip = "10.20.0.1";\n' });
+    expect(newSinceBaseline(check(dir, { hosts: HOSTS }).hits, base).length).toBe(1);
+  });
+  test("a change past character 150 of a long line is new", () => {
+    const pad = "x".repeat(200);
+    const dir = repo({ "src/b.ts": `const ip = "10.20.0.1"; const note = "${pad}";\n` });
+    const base = check(dir, { hosts: HOSTS }).hits.map((h) => h.fp);
+    write(dir, { "src/b.ts": `const ip = "10.20.0.1"; const note = "${pad}y";\n` });
+    expect(newSinceBaseline(check(dir, { hosts: HOSTS }).hits, base).length).toBe(1);
+  });
+  test("a malformed baseline is rejected", () => {
+    expect(() => parseBaseline('"not-an-array"')).toThrow(/array of fingerprint/);
+    expect(() => parseBaseline('["x"]')).toThrow(/array of fingerprint/);
+  });
+});
+
+describe("staged", () => {
+  test("only added lines, with their real line numbers", () => {
+    const dir = repo({ "src/a.ts": 'const old = "/Users/alice/x";\n\n\n\n\nconst y = 1;\n' }, { commit: true });
+    write(dir, { "src/a.ts": 'const old = "/Users/alice/x";\n\n\n\n\nconst y = 1;\nconst ip = "192.168.7.20";\n' });
+    g(dir, "add", "src/a.ts");
+    expect(checkStaged(dir, { hosts: HOSTS }).map((h) => [h.rule, h.line])).toEqual([["H2-private-ip", 7]]);
+  });
+  test("an example added inside an existing block comment passes", () => {
+    const dir = repo({ "src/a.ts": "/*\n * examples:\n */\nconst y = 1;\n" }, { commit: true });
+    write(dir, { "src/a.ts": "/*\n * examples:\n * 10.20.0.1\n */\nconst y = 1;\n" });
+    g(dir, "add", "src/a.ts");
+    expect(checkStaged(dir, { hosts: HOSTS })).toEqual([]);
+  });
+  test("first commit, spaces, non-ASCII names and diff.noprefix all work", () => {
+    const dir = repo({ "src/my file.ts": 'const a = "10.20.0.1";\n', "src/café.ts": 'const b = "10.20.0.2";\n' });
+    g(dir, "config", "diff.noprefix", "true");
+    expect(lits(checkStaged(dir, { hosts: HOSTS })).sort()).toEqual(["10.20.0.1", "10.20.0.2"]);
+    expect(lits(check(dir, { hosts: HOSTS }).hits).sort()).toEqual(["10.20.0.1", "10.20.0.2"]);
+  });
+  test("directives come from the index: a staged bind counts, an untracked one does not", () => {
+    const dir = repo({ "config.env": "# config-home: bind VERIFY_MODE --verify-mode\n" }, { commit: true });
+    write(dir, { "bin/run": "agent --verify-mode warn\nagent --other x\n", "notes.sh": "# config-home: bind OTHER --other\n" });
+    g(dir, "add", "bin/run");
+    writeFileSync(join(dir, "config.env"), "\n"); // removed from the working tree only
+    expect(lits(checkStaged(dir, { hosts: HOSTS }))).toEqual(["--verify-mode warn (bound to VERIFY_MODE)"]);
+  });
+});
+
+describe("CLI", () => {
+  test("staged and added fail (exit 2) outside a repo instead of passing", () => {
+    const nowhere = join(tmp("config-home-cli-"), "missing");
+    expect(cli(["staged", nowhere, "--block"]).status).toBe(2);
+    expect(cli(["added", nowhere, "src/a.ts"], "const x = 1;").status).toBe(2);
+  });
+  test("a missing option value is a usage error", () => {
+    const dir = repo({ "src/a.ts": "const x = 1;\n" });
+    expect(cli(["check", dir, "--baseline"]).status).toBe(2);
+  });
+  test("terminal output carries no source line", () => {
+    const dir = repo({ "src/a.ts": 'const t = "Bearer abc"; const ip = "10.20.0.1";\n' });
+    const r = cli(["staged", dir]);
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain("10.20.0.1");
+    expect(r.stderr).not.toContain("Bearer");
+    expect(cli(["staged", dir, "--block"]).status).toBe(1);
+  });
+});
+
+describe("fleet hosts come from configuration", () => {
+  test("env list, hosts file and hosts dir merge; bad names are dropped", () => {
+    const d = tmp("config-home-hosts-");
+    writeFileSync(join(d, "hosts"), "alpha\n# comment\nbeta # trailing\n");
+    mkdirSync(join(d, "dir", "gamma"), { recursive: true });
+    const env = { HOME: d, XDG_CONFIG_HOME: join(d, "none"), CONFIG_HOME_HOSTS: "delta, bad.name", CONFIG_HOME_HOSTS_FILE: join(d, "hosts"), CONFIG_HOME_HOSTS_DIR: join(d, "dir") };
+    expect(fleetHosts(env).sort()).toEqual(["alpha", "beta", "delta", "gamma"]);
+  });
+});

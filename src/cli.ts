@@ -1,0 +1,102 @@
+#!/usr/bin/env bun
+// config-home CLI.
+//
+//   config-home check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f]
+//       CI. Scans tracked files. Exits 1 when a warn-tier hit is not in the baseline. Advisory lines never fail.
+//   config-home staged [repo] [--block] [--extra-directives f]
+//       pre-commit. Added lines of staged files, warn-tier rules. Warns and passes unless --block.
+//   config-home added <repo> <file> < text
+//       write-time guard. Prints a JSON array of warn-tier hits for the new text of one file.
+//
+// Exit codes: 0 clean (or warn-only staged), 1 new warn-tier hits, 2 usage error or the check could not run.
+// Terminal output names rule, file, line and the matched value only; source lines appear only in --json
+// and `added` output, which go to local consumers, so a CI log never carries a neighbouring secret.
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { check, checkAdded, checkStaged, newSinceBaseline, parseBaseline, repoDirectives, isRegistryText, type Hit } from "./engine";
+import pkg from "../package.json" with { type: "json" };
+
+const FIX_HINT =
+  "Move the value into the config home (with its default) or a host override file. If this file is a\n" +
+  "deliberate table of host values, mark it with a `config-home: registry` comment.";
+const USAGE = "usage: config-home check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f] | staged [repo] [--block] [--extra-directives f] | added <repo> <file> < text | --version";
+class Usage extends Error {}
+
+function parseArgs(args: string[]) {
+  const VALUED = new Set(["--baseline", "--write-baseline", "--extra-directives"]);
+  const BOOL = new Set(["--json", "--block"]);
+  const values = new Map<string, string>();
+  const flags = new Set<string>();
+  const positional: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (VALUED.has(a)) {
+      const v = args[++i];
+      if (v === undefined || v.startsWith("--")) throw new Usage(`${a} needs a value`);
+      values.set(a, v);
+    } else if (BOOL.has(a)) flags.add(a);
+    else if (a.startsWith("--")) throw new Usage(`unknown option ${a}`);
+    else positional.push(a);
+  }
+  return { values, flags, positional };
+}
+const where = (h: Hit) => `${h.file}:${h.line}`;
+
+function main(argv: string[]): number {
+  const [cmd, ...rest] = argv;
+  if (cmd === "--version" || cmd === "version") { console.log(pkg.version); return 0; }
+  const { values, flags, positional } = parseArgs(rest);
+  const extraDirectives = values.get("--extra-directives");
+  if (extraDirectives && !existsSync(extraDirectives)) throw new Usage(`directives file not found: ${extraDirectives}`);
+
+  if (cmd === "check") {
+    const repo = positional[0] ?? ".";
+    const r = check(repo, { extraDirectives });
+    const wb = values.get("--write-baseline");
+    if (wb) {
+      writeFileSync(wb, JSON.stringify(r.hits.map((h) => h.fp).sort(), null, 1) + "\n");
+      console.log(`config-home: wrote ${wb} (${r.hits.length} hits)`);
+      return 0;
+    }
+    const base = values.get("--baseline");
+    if (base && !existsSync(base)) throw new Usage(`baseline not found: ${base}`);
+    const hits = base ? newSinceBaseline(r.hits, parseBaseline(readFileSync(base, "utf8"))) : r.hits;
+    const warn = hits.filter((h) => h.tier === "warn");
+    if (flags.has("--json")) {
+      console.log(JSON.stringify({ repo, files: r.files, homes: r.homes, hits }, null, 1));
+      return warn.length ? 1 : 0;
+    }
+    const by = new Map<string, Hit[]>();
+    for (const h of hits) by.set(h.rule, [...(by.get(h.rule) ?? []), h]);
+    console.log(`config-home check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}${base ? "  (new since baseline)" : ""}`);
+    for (const [rule, hs] of [...by].sort()) console.log(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
+    for (const h of warn) console.log(`  NEW ${h.rule} ${where(h)}  ${h.literal}`);
+    if (warn.length) console.log(FIX_HINT);
+    return warn.length ? 1 : 0;
+  }
+
+  if (cmd === "staged") {
+    const hs = checkStaged(positional[0] ?? ".", { extraDirectives });
+    for (const h of hs) console.error(`config-home: ${h.rule} ${where(h)}: ${h.literal}`);
+    if (hs.length) console.error(`config-home: ${hs.length} hard-coded value(s) added.\n${FIX_HINT}`);
+    return hs.length && flags.has("--block") ? 1 : 0;
+  }
+
+  if (cmd === "added") {
+    const [repo, file] = positional;
+    if (!repo || !file) throw new Usage("added needs <repo> <file>");
+    const d = repoDirectives(repo, { extraDirectives });
+    const text = readFileSync(0, "utf8");
+    console.log(JSON.stringify(checkAdded(file, text, { directives: d, registry: d.registries.has(file) || isRegistryText(file, text) })));
+    return 0;
+  }
+
+  throw new Usage(cmd ? `unknown command ${cmd}` : "missing command");
+}
+
+try {
+  process.exitCode = main(process.argv.slice(2));
+} catch (e) {
+  if (e instanceof Usage) console.error(`config-home: ${e.message}\n${USAGE}`);
+  else console.error(e instanceof Error ? e.message : String(e));
+  process.exitCode = 2;
+}
