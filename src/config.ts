@@ -23,7 +23,7 @@
 //
 // No file means the defaults below. A file that does not parse or has an unknown key or tool stops
 // the run (exit 2), so a typo never turns a check off silently.
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { fleetHosts } from "./engine";
@@ -81,6 +81,7 @@ export function parseRepoConfig(text: string, source = CONFIG_FILE): RepoConfig 
 }
 
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+const TABLE_FILE = /\.(toml|json)$/i;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function parseHosts(v: unknown, source: string, user = false): HostsConfig {
@@ -102,10 +103,17 @@ function parseHosts(v: unknown, source: string, user = false): HostsConfig {
     } else if (k === "required" && !user) {
       if (typeof x !== "boolean" && x !== "ci") throw new ConfigError(`${source}: "hosts.required" must be true, false or "ci"`);
       h.required = x;
-    } else throw new ConfigError(`${source}: unknown key "hosts.${k}" (known: names, env, file, dir, table${user ? "" : ", required"})`);
+    } else if (k === "required") {
+      throw new ConfigError(`${source}: "hosts.required" belongs in the repo's plumbline.json, not the user config`);
+    } else {
+      // A user config is private, so its stray key is not echoed (it could be a host name typed in the wrong place).
+      const which = user ? "an unknown key" : `unknown key "hosts.${k}"`;
+      throw new ConfigError(`${source}: "hosts" has ${which} (known: names, env, file, dir, table${user ? "" : ", required"})`);
+    }
   }
   if (h.table && !h.file) throw new ConfigError(`${source}: "hosts.table" needs "hosts.file"`);
-  if (h.table && !/\.(toml|json)$/i.test(h.file!)) throw new ConfigError(`${source}: "hosts.table" needs a .toml or .json "hosts.file"`);
+  // A path built from a variable is checked once expanded (tableKeys); a literal one is checked now.
+  if (h.table && !h.file!.includes("$") && !TABLE_FILE.test(h.file!)) throw new ConfigError(`${source}: "hosts.table" needs a .toml or .json "hosts.file"`);
   return h;
 }
 
@@ -125,25 +133,57 @@ function expandPath(p: string, repo: string, env: NodeJS.ProcessEnv): string | n
 
 const NOWHERE = { HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent" };
 
-/** A config file's text; a FIFO or device is a ConfigError rather than a read that blocks forever. */
-function readConfigText(file: string, what: string): string {
-  if (!statSync(file).isFile()) throw new ConfigError(`${what} is not a regular file: ${file}`);
-  return readFileSync(file, "utf8");
+/** Whether `file` exists. Only ENOENT/ENOTDIR count as absent: a file that is there but unreadable
+ *  (EACCES and the like) is a ConfigError, so a permissions slip never empties the host list. */
+function present(file: string, what: string): boolean {
+  try {
+    statSync(file);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw new ConfigError(`${what} cannot be read (${code ?? "error"}): ${file}`);
+  }
 }
 
+/** A config file's text. Opened non-blocking and checked on the open descriptor, so a FIFO or device
+ *  (even one swapped in after a path check) is a ConfigError rather than a read that blocks forever. */
+function readConfigText(file: string, what: string): string {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (e) {
+    throw new ConfigError(`${what} cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"}): ${file}`);
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new ConfigError(`${what} is not a regular file: ${file}`);
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const isPlainRecord = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
 /** Keys of the table at dotted `path` in a TOML or JSON file. A missing file gives none; a file that
- *  exists but does not parse, or lacks the table, is a ConfigError, so a typo never empties the list. */
+ *  exists but does not parse, or lacks the table, is a ConfigError, so a typo never empties the list.
+ *  Error text never quotes the file: a parser message can carry a private host name. */
 function tableKeys(file: string, path: string, source: string): string[] {
-  if (!existsSync(file)) return [];
+  if (!TABLE_FILE.test(file)) throw new ConfigError(`${source}: "hosts.table" needs a .toml or .json "hosts.file"`);
+  if (!present(file, "hosts.file")) return [];
   const text = readConfigText(file, "hosts.file");
   let v: unknown;
   try {
     v = /\.toml$/i.test(file) ? Bun.TOML.parse(text) : JSON.parse(text);
-  } catch (e) {
-    throw new ConfigError(`${source}: hosts.file does not parse (${e instanceof Error ? e.message : e})`);
+  } catch {
+    throw new ConfigError(`${source}: hosts.file does not parse as ${/\.toml$/i.test(file) ? "TOML" : "JSON"}: ${file}`);
   }
-  for (const k of path.split(".")) v = v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>)[k] : undefined;
-  if (!v || typeof v !== "object" || Array.isArray(v)) throw new ConfigError(`${source}: hosts.file has no table "${path}"`);
+  for (const k of path.split(".")) v = isPlainRecord(v) && Object.hasOwn(v, k) ? v[k] : undefined;
+  if (!isPlainRecord(v)) throw new ConfigError(`${source}: hosts.file has no table "${path}"`);
   return Object.keys(v);
 }
 
@@ -164,19 +204,20 @@ function collect(h: HostsConfig, base: string, env: NodeJS.ProcessEnv, names: Se
 export function loadUserHosts(env: NodeJS.ProcessEnv = process.env): { hosts: HostsConfig; file: string } | null {
   const named = env.PLUMBLINE_CONFIG;
   const file = named || join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "plumbline", "config.json");
-  if (!existsSync(file)) {
+  if (!present(file, "user config")) {
     if (named) throw new ConfigError(`PLUMBLINE_CONFIG names ${file}, which does not exist`);
     return null;
   }
+  const text = readConfigText(file, "user config");
   let v: unknown;
   try {
-    v = JSON.parse(readConfigText(file, "user config"));
-  } catch (e) {
-    if (e instanceof ConfigError) throw e;
-    throw new ConfigError(`${file}: not valid JSON (${e instanceof Error ? e.message : e})`);
+    v = JSON.parse(text);
+  } catch {
+    // The parser's message quotes the offending token, which could be a host name: not echoed.
+    throw new ConfigError(`${file}: not valid JSON`);
   }
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new ConfigError(`${file}: must be a JSON object`);
-  for (const k of Object.keys(v)) if (!["$schema", "hosts"].includes(k)) throw new ConfigError(`${file}: unknown key "${k}" (known: hosts)`);
+  for (const k of Object.keys(v)) if (!["$schema", "hosts"].includes(k)) throw new ConfigError(`${file}: has an unknown key (known: hosts)`);
   const o = v as Record<string, unknown>;
   return { hosts: "hosts" in o ? parseHosts(o.hosts, file, true) : {}, file };
 }

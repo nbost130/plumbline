@@ -1,5 +1,5 @@
 import { describe, expect, test, afterAll } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -489,12 +489,74 @@ describe("plumbline.json hosts (v0.1.5)", () => {
     expect(missing.status).toBe(2);
     expect(missing.stderr).toContain("does not exist");
     writeFileSync(join(home, "reg", "bad.json"), JSON.stringify({ hosts: { required: true } }));
-    expect(bare(["check", dir], { PLUMBLINE_CONFIG: join(home, "reg", "bad.json") }).stderr).toContain('unknown key "hosts.required"');
+    expect(bare(["check", dir], { PLUMBLINE_CONFIG: join(home, "reg", "bad.json") }).stderr).toContain("belongs in the repo");
     writeFileSync(join(home, "reg", "typo.json"), JSON.stringify({ host: {} }));
     expect(bare(["check", dir], { PLUMBLINE_CONFIG: join(home, "reg", "typo.json") }).status).toBe(2);
     expect(spawnSync("mkfifo", [join(home, "reg", "fifo.json")]).status).toBe(0);
     const fifo = spawnSync(process.execPath, [CLI, "check", dir], { encoding: "utf8", timeout: 10000, env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", PLUMBLINE_CONFIG: join(home, "reg", "fifo.json") } });
     expect(fifo.status).toBe(2);
+  });
+  test("config errors never quote a private name", () => {
+    const home = tmp("pl-leak-");
+    const dir = sshRepo({});
+    writeFileSync(join(home, "dup.toml"), "[hosts.skyforge]\n[hosts.skyforge]\n");
+    writeFileSync(join(home, "dup.json"), JSON.stringify({ hosts: { file: join(home, "dup.toml"), table: "hosts" } }));
+    writeFileSync(join(home, "badjson.json"), '{"hosts": {"names": [skyforge]}}');
+    writeFileSync(join(home, "key.json"), JSON.stringify({ hosts: { skyforge: 1 } }));
+    writeFileSync(join(home, "top.json"), JSON.stringify({ skyforge: 1 }));
+    for (const f of ["dup.json", "badjson.json", "key.json", "top.json"]) {
+      const r = bare(["check", dir], { PLUMBLINE_CONFIG: join(home, f) });
+      expect(r.status).toBe(2);
+      expect(r.stdout + r.stderr).not.toMatch(/skyforge/i);
+    }
+  });
+  test("table: a variable may name the whole registry path; the suffix is checked once expanded", () => {
+    const home = tmp("pl-var-");
+    writeFileSync(join(home, "fleet.toml"), "[hosts.skyforge]\n");
+    writeFileSync(join(home, "fleet.txt"), "skyforge\n");
+    const dir = sshRepo({ hosts: { file: "$FLEET_FILE", table: "hosts" } });
+    expect(bare(["check", dir], { FLEET_FILE: join(home, "fleet.toml") }).status).toBe(1);
+    expect(bare(["check", dir]).status).toBe(0); // unset variable: source skipped
+    const txt = bare(["check", dir], { FLEET_FILE: join(home, "fleet.txt") });
+    expect(txt.status).toBe(2);
+    expect(txt.stderr).toContain(".toml or .json");
+  });
+  test("table: only an own, plain table counts", () => {
+    const home = tmp("pl-own-");
+    writeFileSync(join(home, "empty.json"), "{}");
+    writeFileSync(join(home, "date.toml"), "hosts = 2021-08-08\n");
+    for (const [file, table] of [["empty.json", "__proto__"], ["empty.json", "constructor"], ["date.toml", "hosts"]]) {
+      const r = bare(["check", sshRepo({ hosts: { file: join(home, file), table } })]);
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("has no table");
+    }
+  });
+  test("an existing file that cannot be read is an error, not an empty list", () => {
+    const home = tmp("pl-acl-");
+    mkdirSync(join(home, "locked"));
+    writeFileSync(join(home, "locked", "fleet.toml"), "[hosts.skyforge]\n");
+    writeFileSync(join(home, "locked", "config.json"), "{}");
+    chmodSync(join(home, "locked"), 0o000);
+    try {
+      expect(bare(["check", sshRepo({ hosts: { file: join(home, "locked", "fleet.toml"), table: "hosts" } })]).status).toBe(2);
+      expect(bare(["check", sshRepo({})], { PLUMBLINE_CONFIG: join(home, "locked", "config.json") }).status).toBe(2);
+      expect(bare(["check", sshRepo({})], { HOME: "/nonexistent", XDG_CONFIG_HOME: join(home, "locked") }).status).toBe(2);
+    } finally {
+      chmodSync(join(home, "locked"), 0o755);
+    }
+  });
+  test("baseline lines and errors are masked; a numeric name cannot break --json", () => {
+    const home = tmp("pl-mask2-");
+    const dir = sshRepo({ hosts: { env: "CI_FLEET" } });
+    const wb = bare(["check", dir, "--write-baseline", join(home, "skyforge-base.json")], { CI_FLEET: "skyforge" });
+    expect(wb.status).toBe(0);
+    expect(wb.stdout).not.toMatch(/skyforge/i);
+    const miss = bare(["check", dir, "--baseline", join(home, "skyforge.json")], { CI_FLEET: "skyforge" });
+    expect(miss.status).toBe(2);
+    expect(miss.stderr).not.toMatch(/skyforge/i);
+    const r = bare(["check", sshRepo({}), "--json"], { CI_FLEET: "x", PLUMBLINE_HOSTS: "1" });
+    const j = JSON.parse(r.stdout);
+    expect(typeof j.files).toBe("number");
   });
   test("staged uses the configured hosts too", () => {
     const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "a.sh": "true\n" }, { commit: true });

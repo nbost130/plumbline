@@ -54,6 +54,9 @@ function hostMasker(hosts: string[]): (s: string) => string {
   return (s) => s.replace(re, "<host>");
 }
 
+// Set once the host names are known; every later line, errors included, goes through it.
+let mask: (s: string) => string = (s) => s;
+
 function main(argv: string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === "--version" || cmd === "version") { console.log(pkg.version); return 0; }
@@ -66,7 +69,7 @@ function main(argv: string[]): number {
   const cfg = loadRepoConfig(repo);
   const on = cfg.tools.includes("config-home");
   const hosts = on ? resolveHosts(cfg, repo) : [];
-  const mask = hostMasker(hosts);
+  mask = hostMasker(hosts);
   const out = (s: string) => console.log(mask(s));
   const err = (s: string) => console.error(mask(s));
 
@@ -76,7 +79,7 @@ function main(argv: string[]): number {
     const wb = values.get("--write-baseline");
     if (wb) {
       writeFileSync(wb, JSON.stringify(r.hits.map((h) => h.fp).sort(), null, 1) + "\n");
-      console.log(`plumbline: wrote ${wb} (${r.hits.length} hits)`);
+      out(`plumbline: wrote ${wb} (${r.hits.length} hits)`);
       return 0;
     }
     const base = values.get("--baseline") ?? cfg.baseline;
@@ -84,7 +87,8 @@ function main(argv: string[]): number {
     const hits = base ? newSinceBaseline(r.hits, parseBaseline(readRegularFile(base, "baseline"))) : r.hits;
     const warn = hits.filter((h) => h.tier === "warn");
     if (flags.has("--json")) {
-      out(JSON.stringify({ repo, files: r.files, homes: r.homes, hits }, null, 1));
+      // Masked value by value, never over the serialized text, so a name like "1" cannot break the JSON.
+      console.log(JSON.stringify({ repo, files: r.files, homes: r.homes, hits }, (_k, v) => (typeof v === "string" ? mask(v) : v), 1));
       return warn.length ? 1 : 0;
     }
     const by = new Map<string, Hit[]>();
@@ -119,8 +123,8 @@ function main(argv: string[]): number {
 try {
   process.exitCode = main(process.argv.slice(2));
 } catch (e) {
-  if (e instanceof Usage) console.error(`plumbline: ${e.message}\n${USAGE}`);
-  else if (e instanceof ConfigError) console.error(`plumbline: ${e.message}`);
-  else console.error(e instanceof Error ? e.message : String(e));
+  if (e instanceof Usage) console.error(mask(`plumbline: ${e.message}\n${USAGE}`));
+  else if (e instanceof ConfigError) console.error(mask(`plumbline: ${e.message}`));
+  else console.error(mask(e instanceof Error ? e.message : String(e)));
   process.exitCode = 2;
 }
