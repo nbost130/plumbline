@@ -699,3 +699,23 @@ describe("v0.1.9", () => {
     expect(mod.ConfigError).toBe(ConfigError);
   });
 });
+
+describe("v0.1.9 sweep", () => {
+  test("a plumbline.json that is there but unreadable, or a FIFO, is an error rather than defaults", () => {
+    const dir = tmp("pl-cfg19-");
+    spawnSync("mkfifo", [join(dir, "plumbline.json")]);
+    expect(() => loadRepoConfig(dir)).toThrow("is not a regular file");
+    const d2 = tmp("pl-cfg19b-");
+    mkdirSync(join(d2, "r"));
+    writeFileSync(join(d2, "r", "plumbline.json"), '{"hosts":{"required":true}}');
+    chmodSync(join(d2, "r"), 0o000);
+    let bypass = true;
+    try { statSync(join(d2, "r", "plumbline.json")); } catch { bypass = false; }
+    try {
+      if (!bypass) expect(() => loadRepoConfig(join(d2, "r"))).toThrow(ConfigError);
+    } finally {
+      chmodSync(join(d2, "r"), 0o755);
+    }
+    expect(loadRepoConfig(tmp("pl-cfg19c-"))).toEqual({ tools: ["config-home"] });
+  });
+});

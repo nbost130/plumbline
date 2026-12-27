@@ -23,7 +23,6 @@
 //
 // No file means the defaults below. A file that does not parse or has an unknown key or tool stops
 // the run (exit 2), so a typo never turns a check off silently.
-import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { ConfigError, fleetHosts, hostsFromDir, hostsFromFile, present, readConfigText } from "./engine";
@@ -213,9 +212,9 @@ export function resolveHosts(cfg: RepoConfig, repo: string, env: NodeJS.ProcessE
 /** Reads plumbline.json from the repo root; a relative baseline path resolves against that root. */
 export function loadRepoConfig(repo: string): RepoConfig {
   const file = join(repo, CONFIG_FILE);
-  if (!existsSync(file)) return { ...DEFAULTS };
-  if (!statSync(file).isFile()) throw new ConfigError(`${file} is not a regular file`);
-  const c = parseRepoConfig(readFileSync(file, "utf8"), file);
+  // Only a missing file means defaults: one that is there but unreadable must not drop `required` or the baseline.
+  if (!present(file, CONFIG_FILE)) return { ...DEFAULTS };
+  const c = parseRepoConfig(readConfigText(file, CONFIG_FILE), file);
   if (c.baseline && !c.baseline.startsWith("/")) c.baseline = join(repo, c.baseline);
   return c;
 }
