@@ -9,7 +9,8 @@
     "plumline": "src/cli.ts"
   },
   "exports": {
-    ".": "./src/engine.ts"
+    ".": "./src/engine.ts",
+    "./config": "./src/config.ts"
   },
   "files": [
     "src",

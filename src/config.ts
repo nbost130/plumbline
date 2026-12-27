@@ -23,10 +23,12 @@
 //
 // No file means the defaults below. A file that does not parse or has an unknown key or tool stops
 // the run (exit 2), so a typo never turns a check off silently.
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
-import { fleetHosts } from "./engine";
+import { ConfigError, fleetHosts, hostsFromDir, hostsFromFile, present, readConfigText } from "./engine";
+
+export { ConfigError };
 
 export const CONFIG_FILE = "plumbline.json";
 export const TOOLS = ["config-home"] as const;
@@ -50,8 +52,6 @@ export interface RepoConfig {
 }
 
 export const DEFAULTS: RepoConfig = { tools: ["config-home"] };
-
-export class ConfigError extends Error {}
 
 export function parseRepoConfig(text: string, source = CONFIG_FILE): RepoConfig {
   let v: unknown;
@@ -133,36 +133,6 @@ function expandPath(p: string, repo: string, env: NodeJS.ProcessEnv): string | n
 
 const NOWHERE = { HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent" };
 
-/** Whether `file` exists. Only ENOENT/ENOTDIR count as absent: a file that is there but unreadable
- *  (EACCES and the like) is a ConfigError, so a permissions slip never empties the host list. */
-function present(file: string, what: string): boolean {
-  try {
-    statSync(file);
-    return true;
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw new ConfigError(`${what} cannot be read (${code ?? "error"})`);
-  }
-}
-
-/** A config file's text. Opened non-blocking and checked on the open descriptor, so a FIFO or device
- *  (even one swapped in after a path check) is a ConfigError rather than a read that blocks forever. */
-function readConfigText(file: string, what: string): string {
-  let fd: number;
-  try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
-  } catch (e) {
-    throw new ConfigError(`${what} cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"})`);
-  }
-  try {
-    if (!fstatSync(fd).isFile()) throw new ConfigError(`${what} is not a regular file`);
-    return readFileSync(fd, "utf8");
-  } finally {
-    closeSync(fd);
-  }
-}
-
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
@@ -195,8 +165,8 @@ function collect(h: HostsConfig, base: string, env: NodeJS.ProcessEnv, names: Se
   const dir = h.dir ? expandPath(h.dir, base, env) : null;
   if (file && h.table) {
     for (const n of tableKeys(file, h.table, source)) if (HOST_NAME.test(n)) names.add(n);
-  } else if (file) for (const n of fleetHosts({ ...NOWHERE, PLUMBLINE_HOSTS_FILE: file })) names.add(n);
-  if (dir) for (const n of fleetHosts({ ...NOWHERE, PLUMBLINE_HOSTS_DIR: dir })) names.add(n);
+  } else if (file) for (const n of hostsFromFile(file, `${source}: hosts.file`)) if (HOST_NAME.test(n)) names.add(n);
+  if (dir) for (const n of hostsFromDir(dir, `${source}: hosts.dir`)) if (HOST_NAME.test(n)) names.add(n);
 }
 
 /** The user's own `hosts` block: $PLUMBLINE_CONFIG, else ${XDG_CONFIG_HOME:-~/.config}/plumbline/config.json.
