@@ -627,9 +627,9 @@ describe("host names never reach terminal output (v0.1.6)", () => {
     expect(r.stderr.toLowerCase()).not.toContain("skyforge");
   });
   test("a name inside a longer word is left alone", () => {
-    const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "macos-notes.sh": "ssh mac uptime\n" }, { commit: true });
-    const r = run(["check", dir], { CI_FLEET: "mac" });
-    expect(r.stdout).toContain("macos-notes.sh");
+    const dir = repo({ "plumbline.json": '{"hosts":{"env":"CI_FLEET"}}', "zedboard-notes.sh": "ssh zed uptime\n" }, { commit: true });
+    const r = run(["check", dir], { CI_FLEET: "zed" });
+    expect(r.stdout).toContain("zedboard-notes.sh");
     expect(r.stdout).toContain("<host>");
   });
 });
@@ -638,7 +638,7 @@ describe("v0.1.9", () => {
   test("a second copy of a literal on the same line is its own hit; two regexes of one rule still count once", () => {
     expect(lits(added("src/a.ts", 'const a = ["10.20.0.5", "10.20.0.5"];'))).toEqual(["10.20.0.5", "10.20.0.5"]);
     expect(lits(added("src/a.ts", 'const u = "http://10.20.0.5/x";'))).toEqual(["10.20.0.5"]);
-    // Both copies share the line's fingerprint, so a baseline holds the line's count, and a third copy is new.
+    // Both copies share the line's fingerprint, so a baseline holds the count for that unchanged line.
     const two = added("src/a.ts", 'const a = ["10.20.0.5", "10.20.0.5"];');
     expect(two[0].fp).toBe(two[1].fp);
     expect(newSinceBaseline(two, two.map((h) => h.fp))).toEqual([]);
@@ -717,5 +717,24 @@ describe("v0.1.9 sweep", () => {
       chmodSync(join(d2, "r"), 0o755);
     }
     expect(loadRepoConfig(tmp("pl-cfg19c-"))).toEqual({ tools: ["config-home"] });
+  });
+});
+
+describe("v0.1.9 closure", () => {
+  test("repo config errors never print the config path, a configured value or a parser excerpt", () => {
+    const d = tmp("pl-err-skyforge-");
+    mkdirSync(join(d, "hostsdir"));
+    const cases: [string, RegExp][] = [
+      [`{"hosts":{"file":"${join(d, "hostsdir")}"}}`, /plumbline: plumbline\.json: hosts\.file is not a regular file/],
+      ['{"hosts":{"file":"/srv/skyforge-list","required":true}}', /plumbline: plumbline\.json: hosts\.required is set .*hosts\.file\)/],
+      ['{"hosts": skyforge}', /plumbline: plumbline\.json: not valid JSON\n/],
+    ];
+    for (const [json, want] of cases) {
+      const r = repo({ "plumbline.json": json });
+      const out = spawnSync("bun", [CLI, "check", r], { encoding: "utf8", env: { ...process.env, PLUMBLINE_HOSTS: "", PLUMBLINE_CONFIG: "", XDG_CONFIG_HOME: "/nonexistent" } });
+      expect(out.status).toBe(2);
+      expect(out.stderr).toMatch(want);
+      expect(out.stderr).not.toMatch(/skyforge|pl-err|plumbline-test-/);
+    }
   });
 });

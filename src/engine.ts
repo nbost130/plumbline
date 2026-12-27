@@ -9,7 +9,7 @@
 // against a baseline. "advisory" checks (D1c D2 K-* N) are report lines only and never fail anything.
 // Secrets and env reads outside the loader belong to gitleaks and each repo's linter; they are not
 // reimplemented here.
-import { readFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants } from "node:fs";
+import { readFileSync, readdirSync, statSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants } from "node:fs";
 import { join, basename, normalize, sep } from "node:path";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -63,7 +63,11 @@ export function readConfigText(file: string, what: string): string {
   }
   try {
     if (!fstatSync(fd).isFile()) throw new ConfigError(`${what} is not a regular file`);
-    return readFileSync(fd, "utf8");
+    try {
+      return readFileSync(fd, "utf8");
+    } catch (e) {
+      throw new ConfigError(`${what} cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+    }
   } finally {
     closeSync(fd);
   }

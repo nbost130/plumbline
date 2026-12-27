@@ -52,12 +52,15 @@ export interface RepoConfig {
 
 export const DEFAULTS: RepoConfig = { tools: ["config-home"] };
 
-export function parseRepoConfig(text: string, source = CONFIG_FILE): RepoConfig {
+/** `where` is kept on the result as metadata. Messages always say "plumbline.json", never the path, and never
+ *  quote a parser excerpt: a path or a line of the file can carry a private host name. */
+export function parseRepoConfig(text: string, where = CONFIG_FILE): RepoConfig {
+  const source = CONFIG_FILE;
   let v: unknown;
   try {
     v = JSON.parse(text);
-  } catch (e) {
-    throw new ConfigError(`${source}: not valid JSON (${e instanceof Error ? e.message : e})`);
+  } catch {
+    throw new ConfigError(`${source}: not valid JSON`);
   }
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new ConfigError(`${source}: must be a JSON object`);
   const o = v as Record<string, unknown>;
@@ -76,7 +79,7 @@ export function parseRepoConfig(text: string, source = CONFIG_FILE): RepoConfig 
     baseline = o.baseline;
   }
   const hosts = "hosts" in o ? parseHosts(o.hosts, source) : undefined;
-  return { tools, baseline, hosts, source };
+  return { tools, baseline, hosts, source: where };
 }
 
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
@@ -200,11 +203,12 @@ export function resolveHosts(cfg: RepoConfig, repo: string, env: NodeJS.ProcessE
   const names = new Set(fleetHosts(env));
   const user = loadUserHosts(env);
   if (user) collect(user.hosts, dirname(user.file), env, names, user.label);
-  collect(h, repo, env, names, cfg.source ?? CONFIG_FILE);
+  collect(h, repo, env, names, CONFIG_FILE);
   const inCi = !!env.CI && env.CI !== "false" && env.CI !== "0";
   if ((h.required === true || (h.required === "ci" && inCi)) && names.size === 0) {
-    const from = [h.env && `$${h.env}`, h.file, h.dir, h.names && "names", user?.label].filter(Boolean).join(", ") || "the standard sources";
-    throw new ConfigError(`${cfg.source ?? CONFIG_FILE}: hosts.required is set but no host names were found (looked in ${from})`);
+    // Field and variable names only: a configured path or a variable's value can carry a private name.
+    const from = [h.env && `$${h.env}`,h.file && "hosts.file", h.dir && "hosts.dir", h.names && "hosts.names", user?.label].filter(Boolean).join(", ") || "the standard sources";
+    throw new ConfigError(`${CONFIG_FILE}: hosts.required is set but no host names were found (looked in ${from})`);
   }
   return [...names];
 }

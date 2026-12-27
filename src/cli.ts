@@ -74,7 +74,7 @@ function main(argv: string[]): number {
   const err = (s: string) => console.error(mask(s));
 
   if (cmd === "check") {
-    if (!on) { console.log(`plumbline check: ${repo}  no tools enabled in ${cfg.source}`); return 0; }
+    if (!on) { console.log(`plumbline check: ${repo}  no tools enabled in plumbline.json`); return 0; }
     const r = check(repo, { extraDirectives, hosts });
     const wb = values.get("--write-baseline");
     if (wb) {

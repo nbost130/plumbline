@@ -83,7 +83,8 @@ the CLI uses (standard sources, your user config, the repo's `hosts` block), use
 `import { loadRepoConfig, resolveHosts } from "plumline/config"` and pass the result as `hosts`.
 
 Each copy of a value counts: a line with the same IP twice gives two findings. Both share the line's
-baseline fingerprint, so a baseline holds the count, and a third copy on that line is new.
+baseline fingerprint, so a baseline holds the count for that line. Editing the line changes its
+fingerprint, so every copy on the edited line is new.
 
 ## Declaring the home
 
