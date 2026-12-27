@@ -1,4 +1,9 @@
-# plumbline
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nbost130/plumbline/main/assets/plumbline-dark.svg">
+    <img alt="plumbline" src="https://raw.githubusercontent.com/nbost130/plumbline/main/assets/plumbline.svg" width="360">
+  </picture>
+</h1>
 
 Measures a repo against its own rules. Each check is a tool, and each repo picks the tools it runs in
 `plumbline.json`.
@@ -143,3 +148,7 @@ off in public repos that accept fork PRs.
 `plumbline.baseline.json` is a sorted list of fingerprints: rule, file and a hash of the literal plus
 the whitespace-normalized line. Line numbers are left out, so edits elsewhere do not churn it; a second
 copy of a baselined literal on a different line is still new.
+
+## Logo
+
+The plum is the b. The lettering is Nunito ExtraBold (SIL Open Font License 1.1), converted to outlines. The files are in `assets/`.
