@@ -78,7 +78,12 @@ bunx plumline@0.1.8 staged . [--block]
 echo "$text" | bunx plumline@0.1.8 added . src/file.ts
 ```
 
-As a library: `import { check, checkAdded, checkStaged } from "plumline"`.
+As a library: `import { check, checkAdded, checkStaged } from "plumline"`. To get the same host list
+the CLI uses (standard sources, your user config, the repo's `hosts` block), use
+`import { loadRepoConfig, resolveHosts } from "plumline/config"` and pass the result as `hosts`.
+
+Each copy of a value counts: a line with the same IP twice gives two findings. Both share the line's
+baseline fingerprint, so a baseline holds the count, and a third copy on that line is new.
 
 ## Declaring the home
 
@@ -108,6 +113,9 @@ string, is not a directive.
 H3 matches host names you configure. Nothing is built in. The standard sources, merged:
 `PLUMBLINE_HOSTS` (comma separated), the file in `PLUMBLINE_HOSTS_FILE` (one name per line), the
 entry names of the directory in `PLUMBLINE_HOSTS_DIR`, and `${XDG_CONFIG_HOME:-~/.config}/plumbline/hosts`.
+A source that is not there adds nothing. One that is there but cannot be read (no permission, a
+directory where a file belongs, a FIFO) stops the run with exit 2, so the host list never shrinks
+without a word. The error names the source, never its path.
 
 A repo can add its own sources in `plumbline.json`:
 
