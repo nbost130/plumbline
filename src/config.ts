@@ -5,7 +5,7 @@
 //
 // No file means the defaults below. A file that does not parse or has an unknown key or tool stops
 // the run (exit 2), so a typo never turns a check off silently.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export const CONFIG_FILE = "plumbline.json";
@@ -53,6 +53,7 @@ export function parseRepoConfig(text: string, source = CONFIG_FILE): RepoConfig 
 export function loadRepoConfig(repo: string): RepoConfig {
   const file = join(repo, CONFIG_FILE);
   if (!existsSync(file)) return { ...DEFAULTS };
+  if (!statSync(file).isFile()) throw new ConfigError(`${file} is not a regular file`);
   const c = parseRepoConfig(readFileSync(file, "utf8"), file);
   if (c.baseline && !c.baseline.startsWith("/")) c.baseline = join(repo, c.baseline);
   return c;

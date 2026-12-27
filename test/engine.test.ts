@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { parseRepoConfig, loadRepoConfig } from "../src/config";
+import { parseRepoConfig, loadRepoConfig, ConfigError } from "../src/config";
 import { check, checkAdded, checkStaged, fleetHosts, parseDirectives, emptyDirectives, repoDirectives, newSinceBaseline, parseBaseline } from "../src/engine";
 
 const HOSTS = ["skyforge"]; // a made-up fleet host name
@@ -366,6 +366,29 @@ describe("write-time guard support (v0.1.3)", () => {
     const dir = repo({ "a.ts": "// plumbline: registry\n" });
     expect(repoDirectives(dir).registries.has("a.ts")).toBe(true);
     expect(() => repoDirectives(dir, { timeoutMs: 1 })).toThrow();
+  });
+});
+
+describe("write-time guard support (v0.1.4)", () => {
+  const fifo = (dir: string, name: string) => { const p = join(dir, name); expect(spawnSync("mkfifo", [p]).status).toBe(0); return p; };
+  test("an extra-directives path that is a FIFO throws instead of blocking", () => {
+    const dir = repo({ "a.ts": "// plumbline: registry\n" });
+    const p = fifo(tmp("pl-fifo-"), "extra");
+    expect(() => repoDirectives(dir, { extraDirectives: p })).toThrow(/not a regular file/);
+  });
+  test("a plumbline.json that is a FIFO is a ConfigError, not a hang", () => {
+    const dir = tmp("pl-cfg-fifo-");
+    fifo(dir, "plumbline.json");
+    expect(() => loadRepoConfig(dir)).toThrow(ConfigError);
+  });
+  test("a D1a hit carries the raw value", () => {
+    const text = "# plumbline: bind VERIFY_MODE --verify-mode\nagent --verify-mode warn\n";
+    expect(added("bin/run.sh", text).map((h) => h.value)).toEqual(["warn"]);
+  });
+  test("repoDirectives can leave one file out", () => {
+    const dir = repo({ "a.ts": "// plumbline: registry\n", "b.ts": "// plumbline: registry\n" });
+    const d = repoDirectives(dir, { exclude: "a.ts" });
+    expect([...d.registries].sort()).toEqual(["b.ts"]);
   });
 });
 

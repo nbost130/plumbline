@@ -18,7 +18,9 @@ import { createHash } from "node:crypto";
 export type Tier = "warn" | "advisory";
 // `fp` is the baseline fingerprint: rule + file + hash of the literal and the whole whitespace-normalized
 // line. `text` is a display copy, cut to 150 characters; it is never printed by the CLI unless --json.
-export type Hit = { rule: string; tier: Tier; file: string; line: number; text: string; literal: string; fp: string };
+export type Hit = { rule: string; tier: Tier; file: string; line: number; text: string; literal: string; fp: string; value?: string };
+// `value` is the raw matched value where `literal` is a description of it (D1a: `--flag value (bound to KEY)`),
+// so a caller that redacts detected values can remove the value itself.
 export type Directives = {
   homes: Set<string>;
   registries: Set<string>;
@@ -233,7 +235,7 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
     }
     for (const b of binds) for (const re of b.res) for (const m of ln.matchAll(re)) {
       if (inSearchPattern(ln, m.index ?? 0)) continue;
-      out.push(mkHit("D1a-bound-flag-literal", "warn", file, line, rawLine, `${b.flag} ${m[2]} (bound to ${b.key})`));
+      out.push({ ...mkHit("D1a-bound-flag-literal", "warn", file, line, rawLine, `${b.flag} ${m[2]} (bound to ${b.key})`), value: m[2] });
     }
   });
   return out;
@@ -259,7 +261,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   const d = emptyDirectives();
   const texts = new Map<string, string>();
   for (const f of scan) { const t = read(f); if (t !== null) { texts.set(f, t); parseDirectives(f, t, d); } }
-  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readFileSync(opts.extraDirectives, "utf8"), d, `<extra>/${opts.extraDirectives}`);
+  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readRegularFile(opts.extraDirectives, "extra directives"), d, `<extra>/${opts.extraDirectives}`);
   for (const f of scan) if (CONVENTION_HOME.test(f)) d.homes.add(f);
   for (const x of d.installedAs) d.homes.add(x.file);
   const isHome = (f: string) => d.homes.has(f);
@@ -334,20 +336,27 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   return { hits, homes: [...d.homes], files: scan.length };
 }
 
+// A FIFO or device named where a file is expected would block readFileSync forever; refuse it instead.
+export function readRegularFile(p: string, what: string): string {
+  if (!statSync(p).isFile()) throw new Error(`${what} is not a regular file: ${p}`);
+  return readFileSync(p, "utf8");
+}
+
 // ── Directives for one repo, without a full scan (guard and pre-commit) ───────────────────────────
 // `index: true` reads the staged content (pre-commit); otherwise the working tree, untracked files
 // included (the write-time guard sees files before they are staged). Only files that `check` would
-// scan contribute, so a directive quoted in a README does nothing.
-export function repoDirectives(repo: string, opts: { index?: boolean; extraDirectives?: string; timeoutMs?: number } = {}): Directives {
+// scan contribute, so a directive quoted in a README does nothing. `exclude` leaves one repo-relative file
+// out, so a caller comparing two versions of that file can let each version supply its own directives.
+export function repoDirectives(repo: string, opts: { index?: boolean; extraDirectives?: string; timeoutMs?: number; exclude?: string } = {}): Directives {
   const d = emptyDirectives();
   const where = opts.index ? ["--cached"] : ["--untracked"];
-  const files = git(repo, ["grep", "-z", "-l", "-I", ...where, "-e", "plumbline:"], [0, 1], opts.timeoutMs).stdout.split("\0").filter(Boolean).filter(scannable);
+  const files = git(repo, ["grep", "-z", "-l", "-I", ...where, "-e", "plumbline:"], [0, 1], opts.timeoutMs).stdout.split("\0").filter(Boolean).filter(scannable).filter((f) => f !== opts.exclude);
   for (const f of files) {
     const text = opts.index ? git(repo, ["show", `:${f}`]).stdout : (() => { const p = join(repo, f); return lstatSync(p).isFile() ? readFileSync(p, "utf8") : ""; })();
     parseDirectives(f, text, d);
   }
   const extra = opts.extraDirectives ?? process.env.PLUMBLINE_EXTRA_DIRECTIVES;
-  if (extra) parseDirectives(basename(extra), readFileSync(extra, "utf8"), d, `<extra>/${extra}`);
+  if (extra) parseDirectives(basename(extra), readRegularFile(extra, "extra directives"), d, `<extra>/${extra}`);
   return d;
 }
 
