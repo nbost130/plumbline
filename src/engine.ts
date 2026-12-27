@@ -9,7 +9,7 @@
 // against a baseline. "advisory" checks (D1c D2 K-* N) are report lines only and never fail anything.
 // Secrets and env reads outside the loader belong to gitleaks and each repo's linter; they are not
 // reimplemented here.
-import { readFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, statSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants } from "node:fs";
 import { join, basename, normalize, sep } from "node:path";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -32,15 +32,69 @@ export type Directives = {
 // Sources, merged: PLUMBLINE_HOSTS (comma or whitespace separated), the file named by
 // PLUMBLINE_HOSTS_FILE (one name per line, # comments), the entry names of the directory named by
 // PLUMBLINE_HOSTS_DIR, and ${XDG_CONFIG_HOME:-~/.config}/plumbline/hosts.
+// A source that is absent adds nothing; one that is there but cannot be read is a ConfigError, so a
+// permissions slip never shrinks the host list without a word.
+
+/** A configuration problem: the CLI reports it and exits 2. Messages name a source by a fixed label,
+ *  never by its path or contents, since either can carry a private host name. */
+export class ConfigError extends Error {}
+
+/** Whether `path` exists. Only ENOENT/ENOTDIR count as absent: a path that is there but cannot be
+ *  reached (EACCES and the like) is a ConfigError. */
+export function present(path: string, what: string): boolean {
+  try {
+    statSync(path);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw new ConfigError(`${what} cannot be read (${code ?? "error"})`);
+  }
+}
+
+/** A config file's text. Opened non-blocking and checked on the open descriptor, so a FIFO or device
+ *  (even one swapped in after a path check) is a ConfigError rather than a read that blocks forever. */
+export function readConfigText(file: string, what: string): string {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (e) {
+    throw new ConfigError(`${what} cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new ConfigError(`${what} is not a regular file`);
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const HOST_TOKEN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+const namesFromText = (t: string) => t.split("\n").map((s) => s.replace(/#.*/, "").trim()).filter(Boolean);
+
+/** Names in a hosts file (one per line, # comments). Absent: none. */
+export function hostsFromFile(file: string, what: string): string[] {
+  return present(file, what) ? namesFromText(readConfigText(file, what)) : [];
+}
+
+/** Entry names of a hosts directory. Absent: none; not a directory, or unreadable: ConfigError. */
+export function hostsFromDir(dir: string, what: string): string[] {
+  if (!present(dir, what)) return [];
+  try {
+    return readdirSync(dir).filter((n) => !n.startsWith("."));
+  } catch (e) {
+    throw new ConfigError(`${what} cannot be listed (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+  }
+}
+
 export function fleetHosts(env: NodeJS.ProcessEnv = process.env): string[] {
   const names: string[] = [];
-  const fromText = (t: string) => t.split("\n").map((s) => s.replace(/#.*/, "").trim()).filter(Boolean);
   if (env.PLUMBLINE_HOSTS) names.push(...env.PLUMBLINE_HOSTS.split(/[\s,]+/).filter(Boolean));
+  if (env.PLUMBLINE_HOSTS_FILE) names.push(...hostsFromFile(env.PLUMBLINE_HOSTS_FILE, "$PLUMBLINE_HOSTS_FILE"));
   const xdg = join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "plumbline", "hosts");
-  for (const f of [env.PLUMBLINE_HOSTS_FILE, xdg]) if (f && existsSync(f) && statSync(f).isFile()) names.push(...fromText(readFileSync(f, "utf8")));
-  const dir = env.PLUMBLINE_HOSTS_DIR;
-  if (dir && existsSync(dir) && statSync(dir).isDirectory()) names.push(...readdirSync(dir).filter((n) => !n.startsWith(".")));
-  return [...new Set(names.filter((n) => /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(n)))];
+  names.push(...hostsFromFile(xdg, "${XDG_CONFIG_HOME:-~/.config}/plumbline/hosts"));
+  if (env.PLUMBLINE_HOSTS_DIR) names.push(...hostsFromDir(env.PLUMBLINE_HOSTS_DIR, "$PLUMBLINE_HOSTS_DIR"));
+  return [...new Set(names.filter((n) => HOST_TOKEN.test(n)))];
 }
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -228,9 +282,11 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
   const binds = d.binds.map((b) => ({ ...b, res: bindRegexes(b.flag) }));
   stripComments(file, text).forEach((ln, i) => {
     const line = i + 1, rawLine = raw[i] ?? "";
-    const seen = new Set<string>();                        // one hit per rule and literal on a line
+    // One hit per rule, literal and position: two regexes of one rule matching the same text count once,
+    // and a second copy of the literal elsewhere on the line counts again.
+    const seen = new Set<string>();
     if (!registry) for (const r of rules) for (const m of ln.matchAll(r.re)) {
-      const k = `${r.rule}\u0000${m[0]}`;
+      const k = `${r.rule}\u0000${m.index}\u0000${m[0]}`;
       if ((!r.keep || r.keep(m[0])) && !seen.has(k)) { seen.add(k); out.push(mkHit(r.rule, "warn", file, line, rawLine, m[0])); }
     }
     for (const b of binds) for (const re of b.res) for (const m of ln.matchAll(re)) {

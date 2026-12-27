@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, mkdirSync, statSync, writeFileSync, rmSync, sym
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { parseRepoConfig, loadRepoConfig, ConfigError } from "../src/config";
+import { parseRepoConfig, loadRepoConfig, resolveHosts, ConfigError } from "../src/config";
 import { check, checkAdded, checkStaged, fleetHosts, parseDirectives, emptyDirectives, repoDirectives, newSinceBaseline, parseBaseline } from "../src/engine";
 
 const HOSTS = ["skyforge"]; // a made-up fleet host name
@@ -631,5 +631,71 @@ describe("host names never reach terminal output (v0.1.6)", () => {
     const r = run(["check", dir], { CI_FLEET: "mac" });
     expect(r.stdout).toContain("macos-notes.sh");
     expect(r.stdout).toContain("<host>");
+  });
+});
+
+describe("v0.1.9", () => {
+  test("a second copy of a literal on the same line is its own hit; two regexes of one rule still count once", () => {
+    expect(lits(added("src/a.ts", 'const a = ["10.20.0.5", "10.20.0.5"];'))).toEqual(["10.20.0.5", "10.20.0.5"]);
+    expect(lits(added("src/a.ts", 'const u = "http://10.20.0.5/x";'))).toEqual(["10.20.0.5"]);
+    // Both copies share the line's fingerprint, so a baseline holds the line's count, and a third copy is new.
+    const two = added("src/a.ts", 'const a = ["10.20.0.5", "10.20.0.5"];');
+    expect(two[0].fp).toBe(two[1].fp);
+    expect(newSinceBaseline(two, two.map((h) => h.fp))).toEqual([]);
+    expect(newSinceBaseline([...two, two[0]], two.map((h) => h.fp))).toHaveLength(1);
+  });
+  test("standard host sources: absent adds nothing, a directory or FIFO in place of a file is an error", () => {
+    const d = tmp("pl-std-");
+    const env = { HOME: d, XDG_CONFIG_HOME: join(d, "xdg") };
+    expect(fleetHosts({ ...env, PLUMBLINE_HOSTS_FILE: join(d, "missing"), PLUMBLINE_HOSTS_DIR: join(d, "nodir") })).toEqual([]);
+    mkdirSync(join(d, "xdg", "plumbline", "hosts"), { recursive: true });
+    expect(() => fleetHosts(env)).toThrow(ConfigError);
+    spawnSync("mkfifo", [join(d, "fifo")]);
+    expect(() => fleetHosts({ HOME: d, XDG_CONFIG_HOME: join(d, "none"), PLUMBLINE_HOSTS_FILE: join(d, "fifo") })).toThrow("is not a regular file");
+    writeFileSync(join(d, "afile"), "x\n");
+    expect(() => fleetHosts({ HOME: d, XDG_CONFIG_HOME: join(d, "none"), PLUMBLINE_HOSTS_DIR: join(d, "afile") })).toThrow(ConfigError);
+  });
+  test("standard and repo-block sources that exist but cannot be read are errors that never print the path", () => {
+    const home = tmp("pl-acl19-skyforge-");
+    mkdirSync(join(home, "locked", "hostdir", "skyforge"), { recursive: true });
+    writeFileSync(join(home, "locked", "hosts"), "skyforge\n");
+    chmodSync(join(home, "locked"), 0o000);
+    let bypass = true;
+    try {
+      statSync(join(home, "locked", "hosts"));
+    } catch {
+      bypass = false;
+    }
+    try {
+      if (bypass) return;
+      const none = { HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent" };
+      for (const env of [
+        { ...none, PLUMBLINE_HOSTS_FILE: join(home, "locked", "hosts") },
+        { ...none, PLUMBLINE_HOSTS_DIR: join(home, "locked", "hostdir") },
+        { HOME: "/nonexistent", XDG_CONFIG_HOME: join(home, "locked") },
+      ]) {
+        let err: unknown;
+        try { fleetHosts(env); } catch (e) { err = e; }
+        expect(err).toBeInstanceOf(ConfigError);
+        expect(String((err as Error).message)).not.toMatch(/skyforge|pl-acl19/);
+      }
+      for (const hosts of [{ file: join(home, "locked", "hosts") }, { dir: join(home, "locked", "hostdir") }]) {
+        let err: unknown;
+        try { resolveHosts({ tools: ["config-home"], hosts, source: "plumbline.json" }, home, { HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent" }); } catch (e) { err = e; }
+        expect(err).toBeInstanceOf(ConfigError);
+        expect(String((err as Error).message)).toMatch(/^plumbline\.json: hosts\.(file|dir) cannot be (read|listed)/);
+        expect(String((err as Error).message)).not.toMatch(/skyforge|pl-acl19/);
+      }
+    } finally {
+      chmodSync(join(home, "locked"), 0o755);
+    }
+  });
+  test("the package exports ./config, so a caller resolves hosts the way the CLI does", async () => {
+    const pkg = JSON.parse(require("node:fs").readFileSync(join(import.meta.dir, "..", "package.json"), "utf8"));
+    expect(pkg.exports["./config"]).toBe("./src/config.ts");
+    const mod = await import(join(import.meta.dir, "..", pkg.exports["./config"]));
+    expect(typeof mod.resolveHosts).toBe("function");
+    expect(typeof mod.loadRepoConfig).toBe("function");
+    expect(mod.ConfigError).toBe(ConfigError);
   });
 });
