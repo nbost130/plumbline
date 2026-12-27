@@ -6,6 +6,8 @@ Measures a repo against its own rules. Each check is a tool, and each repo picks
 Tool #1, `config-home`, finds configuration values that were typed into code instead of living in the
 repo's **config home**.
 
+On npm as `plumline` (the plum is the b). The command answers to both `plumbline` and `plumline`.
+
 ## plumbline.json
 
 ```json
@@ -61,16 +63,16 @@ linter, for example Biome `noProcessEnv`).
 
 ```sh
 # CI: fail on new warn-tier hits
-bunx github:nbost130/plumbline#v0.1.0 check .
+bunx plumline@0.1.1 check .
 # accept today's debt once
-bunx github:nbost130/plumbline#v0.1.0 check . --write-baseline plumbline.baseline.json
+bunx plumline@0.1.1 check . --write-baseline plumbline.baseline.json
 # pre-commit: added lines only; warns, or fails with --block
-bunx github:nbost130/plumbline#v0.1.0 staged . [--block]
+bunx plumline@0.1.1 staged . [--block]
 # write-time guard: JSON hits for the added text of one file
-echo "$text" | bunx github:nbost130/plumbline#v0.1.0 added . src/file.ts
+echo "$text" | bunx plumline@0.1.1 added . src/file.ts
 ```
 
-As a library: `import { check, checkAdded, checkStaged } from "@nbost130/plumbline"`.
+As a library: `import { check, checkAdded, checkStaged } from "plumline"`.
 
 ## Declaring the home
 

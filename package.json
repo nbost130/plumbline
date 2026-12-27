@@ -1,17 +1,43 @@
 {
-  "name": "@nbost130/plumbline",
-  "version": "0.1.0",
+  "name": "plumline",
+  "version": "0.1.1",
   "description": "Finds configuration values typed into code instead of living in the repo's one config home.",
   "license": "MIT",
   "type": "module",
-  "bin": { "plumbline": "src/cli.ts" },
-  "exports": { ".": "./src/engine.ts" },
-  "files": ["src", "README.md", "LICENSE"],
-  "engines": { "bun": ">=1.2" },
+  "bin": {
+    "plumbline": "src/cli.ts",
+    "plumline": "src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/engine.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "bun": ">=1.2"
+  },
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "check": "bun src/cli.ts check ."
   },
-  "devDependencies": { "@types/bun": "^1.3.0", "typescript": "^5.9.0" }
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nbost130/plumbline.git"
+  },
+  "homepage": "https://github.com/nbost130/plumbline",
+  "keywords": [
+    "config",
+    "lint",
+    "hardcoded",
+    "12-factor",
+    "ci"
+  ]
 }
