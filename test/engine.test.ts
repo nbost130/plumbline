@@ -1,5 +1,5 @@
 import { describe, expect, test, afterAll } from "bun:test";
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, statSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -510,6 +510,25 @@ describe("plumbline.json hosts (v0.1.5)", () => {
       expect(r.stdout + r.stderr).not.toMatch(/skyforge/i);
     }
   });
+  test("config errors never print a path either (a path can hold a host name)", () => {
+    const home = tmp("pl-path-");
+    mkdirSync(join(home, "skyforge"));
+    writeFileSync(join(home, "skyforge", "fleet.toml"), "[hosts\n");
+    writeFileSync(join(home, "skyforge", "bad.json"), "{");
+    writeFileSync(join(home, "skyforge", "user.json"), JSON.stringify({ hosts: { file: "fleet.toml", table: "hosts" } }));
+    const cases: [object, Record<string, string>][] = [
+      [{ hosts: { file: join(home, "skyforge", "fleet.toml"), table: "hosts" } }, {}],
+      [{}, { PLUMBLINE_CONFIG: join(home, "skyforge", "user.json") }],
+      [{}, { PLUMBLINE_CONFIG: join(home, "skyforge", "bad.json") }],
+      [{}, { PLUMBLINE_CONFIG: join(home, "skyforge", "missing.json") }],
+      [{}, { PLUMBLINE_CONFIG: join(home, "skyforge") }],
+    ];
+    for (const [cfg, env] of cases) {
+      const r = bare(["check", sshRepo(cfg)], env);
+      expect(r.status).toBe(2);
+      expect(r.stdout + r.stderr).not.toMatch(/skyforge/i);
+    }
+  });
   test("table: a variable may name the whole registry path; the suffix is checked once expanded", () => {
     const home = tmp("pl-var-");
     writeFileSync(join(home, "fleet.toml"), "[hosts.skyforge]\n");
@@ -537,7 +556,14 @@ describe("plumbline.json hosts (v0.1.5)", () => {
     writeFileSync(join(home, "locked", "fleet.toml"), "[hosts.skyforge]\n");
     writeFileSync(join(home, "locked", "config.json"), "{}");
     chmodSync(join(home, "locked"), 0o000);
+    let bypass = true; // root (as in many containers) reads through mode 000: nothing to test there
     try {
+      statSync(join(home, "locked", "fleet.toml"));
+    } catch {
+      bypass = false;
+    }
+    try {
+      if (bypass) return;
       expect(bare(["check", sshRepo({ hosts: { file: join(home, "locked", "fleet.toml"), table: "hosts" } })]).status).toBe(2);
       expect(bare(["check", sshRepo({})], { PLUMBLINE_CONFIG: join(home, "locked", "config.json") }).status).toBe(2);
       expect(bare(["check", sshRepo({})], { HOME: "/nonexistent", XDG_CONFIG_HOME: join(home, "locked") }).status).toBe(2);

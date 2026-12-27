@@ -142,7 +142,7 @@ function present(file: string, what: string): boolean {
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw new ConfigError(`${what} cannot be read (${code ?? "error"}): ${file}`);
+    throw new ConfigError(`${what} cannot be read (${code ?? "error"})`);
   }
 }
 
@@ -153,10 +153,10 @@ function readConfigText(file: string, what: string): string {
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch (e) {
-    throw new ConfigError(`${what} cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"}): ${file}`);
+    throw new ConfigError(`${what} cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"})`);
   }
   try {
-    if (!fstatSync(fd).isFile()) throw new ConfigError(`${what} is not a regular file: ${file}`);
+    if (!fstatSync(fd).isFile()) throw new ConfigError(`${what} is not a regular file`);
     return readFileSync(fd, "utf8");
   } finally {
     closeSync(fd);
@@ -174,13 +174,13 @@ const isPlainRecord = (v: unknown): v is Record<string, unknown> => {
  *  Error text never quotes the file: a parser message can carry a private host name. */
 function tableKeys(file: string, path: string, source: string): string[] {
   if (!TABLE_FILE.test(file)) throw new ConfigError(`${source}: "hosts.table" needs a .toml or .json "hosts.file"`);
-  if (!present(file, "hosts.file")) return [];
-  const text = readConfigText(file, "hosts.file");
+  if (!present(file, `${source}: hosts.file`)) return [];
+  const text = readConfigText(file, `${source}: hosts.file`);
   let v: unknown;
   try {
     v = /\.toml$/i.test(file) ? Bun.TOML.parse(text) : JSON.parse(text);
   } catch {
-    throw new ConfigError(`${source}: hosts.file does not parse as ${/\.toml$/i.test(file) ? "TOML" : "JSON"}: ${file}`);
+    throw new ConfigError(`${source}: hosts.file does not parse as ${/\.toml$/i.test(file) ? "TOML" : "JSON"}`);
   }
   for (const k of path.split(".")) v = isPlainRecord(v) && Object.hasOwn(v, k) ? v[k] : undefined;
   if (!isPlainRecord(v)) throw new ConfigError(`${source}: hosts.file has no table "${path}"`);
@@ -201,25 +201,27 @@ function collect(h: HostsConfig, base: string, env: NodeJS.ProcessEnv, names: Se
 
 /** The user's own `hosts` block: $PLUMBLINE_CONFIG, else ${XDG_CONFIG_HOME:-~/.config}/plumbline/config.json.
  *  No default file means none; a named file that is missing, or any file that does not parse, is a ConfigError. */
-export function loadUserHosts(env: NodeJS.ProcessEnv = process.env): { hosts: HostsConfig; file: string } | null {
+export function loadUserHosts(env: NodeJS.ProcessEnv = process.env): { hosts: HostsConfig; file: string; label: string } | null {
   const named = env.PLUMBLINE_CONFIG;
   const file = named || join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "plumbline", "config.json");
-  if (!present(file, "user config")) {
-    if (named) throw new ConfigError(`PLUMBLINE_CONFIG names ${file}, which does not exist`);
+  // Errors run before the host masker exists, so they name the user config by a fixed label, never by its
+  // path or anything read from it: either could carry a private host name.
+  const label = named ? "user config ($PLUMBLINE_CONFIG)" : "user config (${XDG_CONFIG_HOME:-~/.config}/plumbline/config.json)";
+  if (!present(file, label)) {
+    if (named) throw new ConfigError(`${label} does not exist`);
     return null;
   }
-  const text = readConfigText(file, "user config");
+  const text = readConfigText(file, label);
   let v: unknown;
   try {
     v = JSON.parse(text);
   } catch {
-    // The parser's message quotes the offending token, which could be a host name: not echoed.
-    throw new ConfigError(`${file}: not valid JSON`);
+    throw new ConfigError(`${label}: not valid JSON`);
   }
-  if (!v || typeof v !== "object" || Array.isArray(v)) throw new ConfigError(`${file}: must be a JSON object`);
-  for (const k of Object.keys(v)) if (!["$schema", "hosts"].includes(k)) throw new ConfigError(`${file}: has an unknown key (known: hosts)`);
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new ConfigError(`${label}: must be a JSON object`);
+  for (const k of Object.keys(v)) if (!["$schema", "hosts"].includes(k)) throw new ConfigError(`${label}: has an unknown key (known: hosts)`);
   const o = v as Record<string, unknown>;
-  return { hosts: "hosts" in o ? parseHosts(o.hosts, file, true) : {}, file };
+  return { hosts: "hosts" in o ? parseHosts(o.hosts, label, true) : {}, file, label };
 }
 
 /** The repo's host names: the standard sources, the user config, and every source the repo's `hosts`
@@ -228,11 +230,11 @@ export function resolveHosts(cfg: RepoConfig, repo: string, env: NodeJS.ProcessE
   const h = cfg.hosts ?? {};
   const names = new Set(fleetHosts(env));
   const user = loadUserHosts(env);
-  if (user) collect(user.hosts, dirname(user.file), env, names, user.file);
+  if (user) collect(user.hosts, dirname(user.file), env, names, user.label);
   collect(h, repo, env, names, cfg.source ?? CONFIG_FILE);
   const inCi = !!env.CI && env.CI !== "false" && env.CI !== "0";
   if ((h.required === true || (h.required === "ci" && inCi)) && names.size === 0) {
-    const from = [h.env && `$${h.env}`, h.file, h.dir, h.names && "names", user?.file].filter(Boolean).join(", ") || "the standard sources";
+    const from = [h.env && `$${h.env}`, h.file, h.dir, h.names && "names", user?.label].filter(Boolean).join(", ") || "the standard sources";
     throw new ConfigError(`${cfg.source ?? CONFIG_FILE}: hosts.required is set but no host names were found (looked in ${from})`);
   }
   return [...names];
