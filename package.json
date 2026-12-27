@@ -1,17 +1,17 @@
 {
-  "name": "config-home",
+  "name": "@nbost130/plumbline",
   "version": "0.1.0",
   "description": "Finds configuration values typed into code instead of living in the repo's one config home.",
   "license": "MIT",
   "type": "module",
-  "bin": { "config-home": "src/cli.ts" },
+  "bin": { "plumbline": "src/cli.ts" },
   "exports": { ".": "./src/engine.ts" },
   "files": ["src", "README.md", "LICENSE"],
   "engines": { "bun": ">=1.2" },
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "check": "bun src/cli.ts check . --baseline config-home.baseline.json"
+    "check": "bun src/cli.ts check ."
   },
   "devDependencies": { "@types/bun": "^1.3.0", "typescript": "^5.9.0" }
 }

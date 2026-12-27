@@ -1,4 +1,4 @@
-// config-home engine: finds configuration values that were typed into code instead of living in the
+// plumbline engine: finds configuration values that were typed into code instead of living in the
 // repo's one config home. Library entry point; the CLI is src/cli.ts.
 //
 // Rule: each repo has one config home (a config file plus the one typed module that loads and validates
@@ -27,16 +27,16 @@ export type Directives = {
 };
 
 // ── Fleet host names: configuration, never typed into this package ────────────────────────────────
-// Sources, merged: CONFIG_HOME_HOSTS (comma or whitespace separated), the file named by
-// CONFIG_HOME_HOSTS_FILE (one name per line, # comments), the entry names of the directory named by
-// CONFIG_HOME_HOSTS_DIR, and ${XDG_CONFIG_HOME:-~/.config}/config-home/hosts.
+// Sources, merged: PLUMBLINE_HOSTS (comma or whitespace separated), the file named by
+// PLUMBLINE_HOSTS_FILE (one name per line, # comments), the entry names of the directory named by
+// PLUMBLINE_HOSTS_DIR, and ${XDG_CONFIG_HOME:-~/.config}/plumbline/hosts.
 export function fleetHosts(env: NodeJS.ProcessEnv = process.env): string[] {
   const names: string[] = [];
   const fromText = (t: string) => t.split("\n").map((s) => s.replace(/#.*/, "").trim()).filter(Boolean);
-  if (env.CONFIG_HOME_HOSTS) names.push(...env.CONFIG_HOME_HOSTS.split(/[\s,]+/).filter(Boolean));
-  const xdg = join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "config-home", "hosts");
-  for (const f of [env.CONFIG_HOME_HOSTS_FILE, xdg]) if (f && existsSync(f) && statSync(f).isFile()) names.push(...fromText(readFileSync(f, "utf8")));
-  const dir = env.CONFIG_HOME_HOSTS_DIR;
+  if (env.PLUMBLINE_HOSTS) names.push(...env.PLUMBLINE_HOSTS.split(/[\s,]+/).filter(Boolean));
+  const xdg = join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "plumbline", "hosts");
+  for (const f of [env.PLUMBLINE_HOSTS_FILE, xdg]) if (f && existsSync(f) && statSync(f).isFile()) names.push(...fromText(readFileSync(f, "utf8")));
+  const dir = env.PLUMBLINE_HOSTS_DIR;
   if (dir && existsSync(dir) && statSync(dir).isDirectory()) names.push(...readdirSync(dir).filter((n) => !n.startsWith(".")));
   return [...new Set(names.filter((n) => /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(n)))];
 }
@@ -139,13 +139,13 @@ const PY_DEF = /os\.(?:environ\.get|getenv)\(\s*["']([A-Z][A-Z0-9_]{2,})["']\s*,
 
 // ── Directives ────────────────────────────────────────────────────────────────────────────────────
 // A directive is a whole comment line, behind any comment marker, with nothing else on it:
-//   config-home: home [path]          this file (or path, e.g. a comment-less JSON file) is a config home
-//   config-home: registry             a deliberate table of host or model values; host literals allowed
-//   config-home: bind KEY --flag      --flag takes its value from KEY; a literal value for it is a finding
-//   config-home: installed-as /abs    this file is installed at /abs on hosts (an env-format override home)
+//   plumbline: home [path]          this file (or path, e.g. a comment-less JSON file) is a config home
+//   plumbline: registry             a deliberate table of host or model values; host literals allowed
+//   plumbline: bind KEY --flag      --flag takes its value from KEY; a literal value for it is a finding
+//   plumbline: installed-as /abs    this file is installed at /abs on hosts (an env-format override home)
 // A line with anything else after the arguments (like the explanations above) is not a directive.
 export const emptyDirectives = (): Directives => ({ homes: new Set(), registries: new Set(), binds: [], installedAs: [] });
-const DIRECTIVE = /^[ \t]*(#|\/\/|--|\/\*|\*)[ \t]*config-home:[ \t]*(home|registry|bind|installed-as)\b(.*)$/;
+const DIRECTIVE = /^[ \t]*(#|\/\/|--|\/\*|\*)[ \t]*plumbline:[ \t]*(home|registry|bind|installed-as)\b(.*)$/;
 const PATH_ARG = /^[\w.@/-]+$/;
 const FLAG_ARG = /^--[a-z][a-z0-9-]*$/;
 // Only lines that are entirely comment count: a directive-looking line inside a string is not one.
@@ -153,7 +153,7 @@ const FLAG_ARG = /^--[a-z][a-z0-9-]*$/;
 // `file`, whose extension picks the comment syntax. An external directives file gets an identity that
 // cannot equal a repo path, so its registry marker never exempts a repo file of the same name.
 export function parseDirectives(file: string, text: string, d: Directives, as: string = file): Directives {
-  if (!text.includes("config-home:")) return d;
+  if (!text.includes("plumbline:")) return d;
   const raw = text.split("\n");
   const code = stripComments(file, text);
   const dashComments = /\.(sql|lua)$/i.test(file);
@@ -188,7 +188,7 @@ export function newSinceBaseline(hits: Hit[], baseline: string[]): Hit[] {
 }
 export function parseBaseline(json: string): string[] {
   const v = JSON.parse(json);
-  if (!Array.isArray(v) || !v.every((x) => typeof x === "string" && /^[\w-]+\|[\s\S]+\|[0-9a-f]{12}$/.test(x))) throw new Error("config-home: baseline must be a JSON array of fingerprint strings");
+  if (!Array.isArray(v) || !v.every((x) => typeof x === "string" && /^[\w-]+\|[\s\S]+\|[0-9a-f]{12}$/.test(x))) throw new Error("plumbline: baseline must be a JSON array of fingerprint strings");
   return v;
 }
 
@@ -196,7 +196,7 @@ export function parseBaseline(json: string): string[] {
 function git(repo: string, args: string[], ok: number[] = [0]): { status: number; stdout: string } {
   const r = spawnSync("git", ["-C", repo, "-c", "core.quotePath=false", ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
   if (r.error) throw r.error;
-  if (!ok.includes(r.status ?? -1)) throw new Error(`config-home: git ${args[0]} failed in ${repo} (exit ${r.status}): ${(r.stderr || "").trim().split("\n")[0]}`);
+  if (!ok.includes(r.status ?? -1)) throw new Error(`plumbline: git ${args[0]} failed in ${repo} (exit ${r.status}): ${(r.stderr || "").trim().split("\n")[0]}`);
   return { status: r.status ?? -1, stdout: r.stdout };
 }
 const scannable = (f: string) => (CODE.test(f) || ENV_FORMAT.test(f) || CONVENTION_HOME.test(f)) && !TEST.test(f) && !GEN.test(f) && !DOCS.test(f);
@@ -338,12 +338,12 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
 export function repoDirectives(repo: string, opts: { index?: boolean; extraDirectives?: string } = {}): Directives {
   const d = emptyDirectives();
   const where = opts.index ? ["--cached"] : ["--untracked"];
-  const files = git(repo, ["grep", "-z", "-l", "-I", ...where, "-e", "config-home:"], [0, 1]).stdout.split("\0").filter(Boolean).filter(scannable);
+  const files = git(repo, ["grep", "-z", "-l", "-I", ...where, "-e", "plumbline:"], [0, 1]).stdout.split("\0").filter(Boolean).filter(scannable);
   for (const f of files) {
     const text = opts.index ? git(repo, ["show", `:${f}`]).stdout : (() => { const p = join(repo, f); return lstatSync(p).isFile() ? readFileSync(p, "utf8") : ""; })();
     parseDirectives(f, text, d);
   }
-  const extra = opts.extraDirectives ?? process.env.CONFIG_HOME_EXTRA_DIRECTIVES;
+  const extra = opts.extraDirectives ?? process.env.PLUMBLINE_EXTRA_DIRECTIVES;
   if (extra) parseDirectives(basename(extra), readFileSync(extra, "utf8"), d, `<extra>/${extra}`);
   return d;
 }

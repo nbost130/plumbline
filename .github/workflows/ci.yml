@@ -12,5 +12,5 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test
-      - name: config-home on itself
-        run: bun src/cli.ts check . --baseline config-home.baseline.json
+      - name: plumbline on itself
+        run: bun src/cli.ts check .

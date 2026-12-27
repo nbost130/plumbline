@@ -1,6 +1,24 @@
-# config-home
+# plumbline
 
-Finds configuration values that were typed into code instead of living in the repo's **config home**.
+Measures a repo against its own rules. Each check is a tool, and each repo picks the tools it runs in
+`plumbline.json`.
+
+Tool #1, `config-home`, finds configuration values that were typed into code instead of living in the
+repo's **config home**.
+
+## plumbline.json
+
+```json
+{
+  "tools": ["config-home"],
+  "baseline": "plumbline.baseline.json"
+}
+```
+
+- `tools`: the tools this repo runs. Known today: `config-home`. An empty list turns plumbline off.
+- `baseline`: the accepted-findings file `check` compares against. `--baseline` on the command line wins.
+- No file means `config-home` with no baseline. An unknown key or tool, or JSON that does not parse,
+  stops the run with exit 2, so a typo never turns a check off quietly.
 
 ## The rule
 
@@ -43,16 +61,16 @@ linter, for example Biome `noProcessEnv`).
 
 ```sh
 # CI: fail on new warn-tier hits
-bunx github:nbost130/config-home#v0.1.0 check . --baseline config-home.baseline.json
+bunx github:nbost130/plumbline#v0.1.0 check .
 # accept today's debt once
-bunx github:nbost130/config-home#v0.1.0 check . --write-baseline config-home.baseline.json
+bunx github:nbost130/plumbline#v0.1.0 check . --write-baseline plumbline.baseline.json
 # pre-commit: added lines only; warns, or fails with --block
-bunx github:nbost130/config-home#v0.1.0 staged . [--block]
+bunx github:nbost130/plumbline#v0.1.0 staged . [--block]
 # write-time guard: JSON hits for the added text of one file
-echo "$text" | bunx github:nbost130/config-home#v0.1.0 added . src/file.ts
+echo "$text" | bunx github:nbost130/plumbline#v0.1.0 added . src/file.ts
 ```
 
-As a library: `import { check, checkAdded, checkStaged } from "config-home"`.
+As a library: `import { check, checkAdded, checkStaged } from "@nbost130/plumbline"`.
 
 ## Declaring the home
 
@@ -61,11 +79,11 @@ Conventional homes are found automatically among tracked files: `config.env`, `.
 behind a comment marker:
 
 ```
-# config-home: home
-// config-home: home config.json
-# config-home: registry
-# config-home: bind VERIFY_MODE --verify-mode
-# config-home: installed-as /etc/app/config.env
+# plumbline: home
+// plumbline: home config.json
+# plumbline: registry
+# plumbline: bind VERIFY_MODE --verify-mode
+# plumbline: installed-as /etc/app/config.env
 ```
 
 - `home` marks this file as a config home. With a path, it names a comment-less JSON home from its loader.
@@ -80,11 +98,11 @@ string, is not a directive.
 ## Fleet host names
 
 H3 matches host names you configure. Nothing is built in. Sources, merged:
-`CONFIG_HOME_HOSTS` (comma separated), the file in `CONFIG_HOME_HOSTS_FILE` (one name per line), the
-entry names of the directory in `CONFIG_HOME_HOSTS_DIR`, and `${XDG_CONFIG_HOME:-~/.config}/config-home/hosts`.
+`PLUMBLINE_HOSTS` (comma separated), the file in `PLUMBLINE_HOSTS_FILE` (one name per line), the
+entry names of the directory in `PLUMBLINE_HOSTS_DIR`, and `${XDG_CONFIG_HOME:-~/.config}/plumbline/hosts`.
 
 ## Baseline
 
-`config-home.baseline.json` is a sorted list of fingerprints: rule, file and a hash of the literal plus
+`plumbline.baseline.json` is a sorted list of fingerprints: rule, file and a hash of the literal plus
 the whitespace-normalized line. Line numbers are left out, so edits elsewhere do not churn it; a second
 copy of a baselined literal on a different line is still new.

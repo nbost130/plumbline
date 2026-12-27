@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from "node
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { parseRepoConfig, loadRepoConfig } from "../src/config";
 import { check, checkAdded, checkStaged, fleetHosts, parseDirectives, emptyDirectives, repoDirectives, newSinceBaseline, parseBaseline } from "../src/engine";
 
 const HOSTS = ["skyforge"]; // a made-up fleet host name
@@ -13,7 +14,7 @@ const tmp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push
 const g = (dir: string, ...a: string[]) => spawnSync("git", ["-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=t", ...a], { encoding: "utf8" });
 const write = (dir: string, files: Record<string, string>) => { for (const [f, t] of Object.entries(files)) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), t); } };
 function repo(files: Record<string, string>, opts: { commit?: boolean } = {}): string {
-  const dir = tmp("config-home-test-");
+  const dir = tmp("plumbline-test-");
   g(dir, "init", "-q", "-b", "main");
   write(dir, files);
   g(dir, "add", "-A");
@@ -22,7 +23,7 @@ function repo(files: Record<string, string>, opts: { commit?: boolean } = {}): s
 }
 const rules = (hs: { rule: string }[]) => hs.map((h) => h.rule).sort();
 const lits = (hs: { literal: string }[]) => hs.map((h) => h.literal);
-const cli = (args: string[], input?: string) => spawnSync("bun", [CLI, ...args], { encoding: "utf8", input, env: { ...process.env, CONFIG_HOME_HOSTS: HOSTS.join(","), XDG_CONFIG_HOME: "/nonexistent" } });
+const cli = (args: string[], input?: string) => spawnSync("bun", [CLI, ...args], { encoding: "utf8", input, env: { ...process.env, PLUMBLINE_HOSTS: HOSTS.join(","), XDG_CONFIG_HOME: "/nonexistent" } });
 const added = (file: string, text: string, d = emptyDirectives()) => checkAdded(file, text, { hosts: HOSTS, directives: d });
 
 describe("H1 home paths", () => {
@@ -77,10 +78,10 @@ describe("what is not checked", () => {
 describe("directives", () => {
   test("every form parses, including a block comment", () => {
     const d = emptyDirectives();
-    parseDirectives("a.ts", "// config-home: home\n", d);
-    parseDirectives("loader.ts", "/* config-home: home config.json */\n", d);
-    parseDirectives("known.ts", "// config-home: registry\n", d);
-    parseDirectives("config.env", "# config-home: bind VERIFY_MODE --verify-mode\n# config-home: installed-as /etc/app/config.env\n", d);
+    parseDirectives("a.ts", "// plumbline: home\n", d);
+    parseDirectives("loader.ts", "/* plumbline: home config.json */\n", d);
+    parseDirectives("known.ts", "// plumbline: registry\n", d);
+    parseDirectives("config.env", "# plumbline: bind VERIFY_MODE --verify-mode\n# plumbline: installed-as /etc/app/config.env\n", d);
     expect([...d.homes].sort()).toEqual(["a.ts", "config.json"]);
     expect([...d.registries]).toEqual(["known.ts"]);
     expect(d.binds).toEqual([{ key: "VERIFY_MODE", flag: "--verify-mode", at: "config.env" }]);
@@ -88,25 +89,25 @@ describe("directives", () => {
   });
   test("prose that explains a directive, or a directive inside a string, is not one", () => {
     const d = emptyDirectives();
-    parseDirectives("e.ts", "//   config-home: registry   a table of host values\n//   config-home: home [path]   a home\n", d);
-    parseDirectives("t.ts", "const doc = `\n// config-home: registry\n`;\n", d);
-    parseDirectives("s.ts", "// config-home: registry */\n", d);
+    parseDirectives("e.ts", "//   plumbline: registry   a table of host values\n//   plumbline: home [path]   a home\n", d);
+    parseDirectives("t.ts", "const doc = `\n// plumbline: registry\n`;\n", d);
+    parseDirectives("s.ts", "// plumbline: registry */\n", d);
     expect(d.registries.size + d.homes.size).toBe(0);
-    expect(lits(added("t.ts", 'const doc = `\n// config-home: registry\n`;\nconst ip = "10.20.0.1";'))).toEqual(["10.20.0.1"]);
+    expect(lits(added("t.ts", 'const doc = `\n// plumbline: registry\n`;\nconst ip = "10.20.0.1";'))).toEqual(["10.20.0.1"]);
   });
   test("a registry may hold host values, whether the marker is in the new text or already in the file", () => {
-    expect(added("fleet/known.ts", '// config-home: registry\nexport const h = "10.20.0.1";')).toEqual([]);
+    expect(added("fleet/known.ts", '// plumbline: registry\nexport const h = "10.20.0.1";')).toEqual([]);
     const d = emptyDirectives(); d.registries.add("fleet/known.ts");
     expect(added("fleet/known.ts", 'export const h2 = "10.20.0.2";', d)).toEqual([]);
   });
   test("repoDirectives attributes each directive to its file, and ignores docs", () => {
-    const dir = repo({ "config.env": "# config-home: installed-as /etc/app/config.env\n", "README.md": "# config-home: bind K --kflag\n" });
+    const dir = repo({ "config.env": "# plumbline: installed-as /etc/app/config.env\n", "README.md": "# plumbline: bind K --kflag\n" });
     const d = repoDirectives(dir);
     expect(d.installedAs).toEqual([{ path: "/etc/app/config.env", file: "config.env" }]);
     expect(d.binds).toEqual([]);
   });
   test("an installed-as file is exempt in every mode", () => {
-    const dir = repo({ "host/app.conf": "# config-home: installed-as /etc/app/app.conf\nBRIDGE=10.20.0.1\n" });
+    const dir = repo({ "host/app.conf": "# plumbline: installed-as /etc/app/app.conf\nBRIDGE=10.20.0.1\n" });
     const d = repoDirectives(dir);
     expect(checkAdded("host/app.conf", "BRIDGE=10.20.0.1", { hosts: HOSTS, directives: d })).toEqual([]);
     expect(checkStaged(dir, { hosts: HOSTS })).toEqual([]);
@@ -115,7 +116,7 @@ describe("directives", () => {
 });
 
 describe("D1a bound flags", () => {
-  const d = parseDirectives("config.env", "# config-home: bind VERIFY_MODE --verify-mode\n# config-home: bind BIND_IP --ip\n", emptyDirectives());
+  const d = parseDirectives("config.env", "# plumbline: bind VERIFY_MODE --verify-mode\n# plumbline: bind BIND_IP --ip\n", emptyDirectives());
   test("the trigger case flags a literal in a unit and passes the $VAR forms", () => {
     expect(rules(added("systemd/agent.service", "ExecStart=/usr/bin/agent start --verify-mode warn", d))).toEqual(["D1a-bound-flag-literal"]);
     expect(added("systemd/agent.service", "ExecStart=/usr/bin/agent start --verify-mode ${VERIFY_MODE}", d)).toEqual([]);
@@ -147,7 +148,7 @@ describe("repo check", () => {
     expect(got).not.toContain("H1-home-path"); // only in a test file
   });
   test("a large source file is scanned; a symlink out of the repo is not followed", () => {
-    const outside = tmp("config-home-outside-");
+    const outside = tmp("plumbline-outside-");
     writeFileSync(join(outside, "secret.ts"), 'const marker = "10.20.0.77";\n');
     const dir = repo({ "src/big.ts": "x;\n".repeat(200_000) + 'const ip = "10.20.0.5";\n' });
     symlinkSync(join(outside, "secret.ts"), join(dir, "src/link.ts"));
@@ -155,7 +156,7 @@ describe("repo check", () => {
     expect(lits(check(dir, { hosts: HOSTS }).hits)).toEqual(["10.20.0.5"]);
   });
   test("a directory that is not a repo is an error, not a clean result", () => {
-    expect(() => check(tmp("config-home-norepo-"), { hosts: HOSTS })).toThrow();
+    expect(() => check(tmp("plumbline-norepo-"), { hosts: HOSTS })).toThrow();
   });
 });
 
@@ -199,8 +200,8 @@ describe("staged", () => {
     expect(lits(check(dir, { hosts: HOSTS }).hits).sort()).toEqual(["10.20.0.1", "10.20.0.2"]);
   });
   test("directives come from the index: a staged bind counts, an untracked one does not", () => {
-    const dir = repo({ "config.env": "# config-home: bind VERIFY_MODE --verify-mode\n" }, { commit: true });
-    write(dir, { "bin/run": "agent --verify-mode warn\nagent --other x\n", "notes.sh": "# config-home: bind OTHER --other\n" });
+    const dir = repo({ "config.env": "# plumbline: bind VERIFY_MODE --verify-mode\n" }, { commit: true });
+    write(dir, { "bin/run": "agent --verify-mode warn\nagent --other x\n", "notes.sh": "# plumbline: bind OTHER --other\n" });
     g(dir, "add", "bin/run");
     writeFileSync(join(dir, "config.env"), "\n"); // removed from the working tree only
     expect(lits(checkStaged(dir, { hosts: HOSTS }))).toEqual(["--verify-mode warn (bound to VERIFY_MODE)"]);
@@ -209,7 +210,7 @@ describe("staged", () => {
 
 describe("CLI", () => {
   test("staged and added fail (exit 2) outside a repo instead of passing", () => {
-    const nowhere = join(tmp("config-home-cli-"), "missing");
+    const nowhere = join(tmp("plumbline-cli-"), "missing");
     expect(cli(["staged", nowhere, "--block"]).status).toBe(2);
     expect(cli(["added", nowhere, "src/a.ts"], "const x = 1;").status).toBe(2);
   });
@@ -229,17 +230,17 @@ describe("CLI", () => {
 
 describe("fleet hosts come from configuration", () => {
   test("env list, hosts file and hosts dir merge; bad names are dropped", () => {
-    const d = tmp("config-home-hosts-");
+    const d = tmp("plumbline-hosts-");
     writeFileSync(join(d, "hosts"), "alpha\n# comment\nbeta # trailing\n");
     mkdirSync(join(d, "dir", "gamma"), { recursive: true });
-    const env = { HOME: d, XDG_CONFIG_HOME: join(d, "none"), CONFIG_HOME_HOSTS: "delta, bad.name", CONFIG_HOME_HOSTS_FILE: join(d, "hosts"), CONFIG_HOME_HOSTS_DIR: join(d, "dir") };
+    const env = { HOME: d, XDG_CONFIG_HOME: join(d, "none"), PLUMBLINE_HOSTS: "delta, bad.name", PLUMBLINE_HOSTS_FILE: join(d, "hosts"), PLUMBLINE_HOSTS_DIR: join(d, "dir") };
     expect(fleetHosts(env).sort()).toEqual(["alpha", "beta", "delta", "gamma"]);
   });
 });
 
 describe("closure review round 2", () => {
   test("a tracked file under a parent directory that links out of the repo is not read", () => {
-    const outside = tmp("config-home-outside-dir-");
+    const outside = tmp("plumbline-outside-dir-");
     writeFileSync(join(outside, "x.ts"), 'const m = "10.20.0.88";\n');
     const dir = repo({ "lib/x.ts": "const ok = 1;\n" }, { commit: true });
     rmSync(join(dir, "lib"), { recursive: true });
@@ -249,10 +250,10 @@ describe("closure review round 2", () => {
   test("added: ./ paths match the registry, and a new file can declare itself installed-as", () => {
     const d = emptyDirectives(); d.registries.add("fleet/known.ts");
     expect(checkAdded("./fleet/known.ts", 'const h = "10.20.0.2";', { hosts: HOSTS, directives: d })).toEqual([]);
-    expect(checkAdded("host/new.conf", "# config-home: installed-as /etc/app/new.conf\nBRIDGE=10.20.0.1", { hosts: HOSTS })).toEqual([]);
+    expect(checkAdded("host/new.conf", "# plumbline: installed-as /etc/app/new.conf\nBRIDGE=10.20.0.1", { hosts: HOSTS })).toEqual([]);
   });
   test("nested templates: a registry-looking line inside one is not a directive, and a URL inside one is code", () => {
-    const nested = "const t = `outer ${ `\n// config-home: registry\n` } end`;\nconst ip = \"10.20.0.3\";";
+    const nested = "const t = `outer ${ `\n// plumbline: registry\n` } end`;\nconst ip = \"10.20.0.3\";";
     expect(lits(added("src/n.ts", nested))).toEqual(["10.20.0.3"]);
     const url = "const t = `a\n${ `see http://10.20.0.4/x` }\n`;";
     expect(lits(added("src/u.ts", url))).toEqual(["10.20.0.4"]);
@@ -278,22 +279,73 @@ describe("closure review round 2", () => {
     expect(checkStaged(dir, { hosts: HOSTS }).map((h) => [h.literal, h.line])).toEqual([["10.20.0.9", 1]]);
   });
   test("an external directives file never exempts a repo file of the same name", () => {
-    const ext = join(tmp("config-home-ext-"), "a.ts");
-    writeFileSync(ext, "// config-home: registry\n");
+    const ext = join(tmp("plumbline-ext-"), "a.ts");
+    writeFileSync(ext, "// plumbline: registry\n");
     const dir = repo({ "a.ts": 'const ip = "10.20.0.1";\n' });
     expect(lits(check(dir, { hosts: HOSTS, extraDirectives: ext }).hits)).toEqual(["10.20.0.1"]);
     expect(lits(checkStaged(dir, { hosts: HOSTS, extraDirectives: ext }))).toEqual(["10.20.0.1"]);
   });
   test("a baseline written for a filename with a line break loads again", () => {
     const dir = repo({ "src/odd\nname.ts": 'const ip = "10.20.0.1";\n' });
-    const base = join(tmp("config-home-base-"), "b.json");
+    const base = join(tmp("plumbline-base-"), "b.json");
     expect(cli(["check", dir, "--write-baseline", base]).status).toBe(0);
     expect(cli(["check", dir, "--baseline", base]).status).toBe(0);
   });
   test("a bound flag inside any quoted grep pattern is a search, not a value; sh -c still counts", () => {
-    const d = parseDirectives("config.env", "# config-home: bind LEVEL --level\n", emptyDirectives());
+    const d = parseDirectives("config.env", "# plumbline: bind LEVEL --level\n", emptyDirectives());
     expect(added("ops/check.sh", "pgrep -af agent | grep -Fq -- 'prefix --level WARN'", d)).toEqual([]);
     expect(rules(added("ops/run.sh", "sh -c 'agent --level WARN'", d))).toEqual(["D1a-bound-flag-literal"]);
     expect(rules(added("ops/run.sh", "grep -q x log && agent --level WARN", d))).toEqual(["D1a-bound-flag-literal"]);
+  });
+});
+
+describe("plumbline.json", () => {
+  test("no file: config-home runs, no baseline", () => {
+    expect(loadRepoConfig(tmp("plumbline-cfg-"))).toEqual({ tools: ["config-home"] });
+  });
+  test("parses tools and baseline; a relative baseline resolves against the repo", () => {
+    const d = tmp("plumbline-cfg-");
+    writeFileSync(join(d, "plumbline.json"), '{"tools":["config-home"],"baseline":"b.json"}');
+    const c = loadRepoConfig(d);
+    expect(c.tools).toEqual(["config-home"]);
+    expect(c.baseline).toBe(join(d, "b.json"));
+  });
+  test("a typo stops the run instead of turning a check off", () => {
+    expect(() => parseRepoConfig("{")).toThrow(/not valid JSON/);
+    expect(() => parseRepoConfig("[]")).toThrow(/JSON object/);
+    expect(() => parseRepoConfig('{"tool":["config-home"]}')).toThrow(/unknown key "tool"/);
+    expect(() => parseRepoConfig('{"tools":["confighome"]}')).toThrow(/unknown tool "confighome"/);
+    expect(() => parseRepoConfig('{"tools":"config-home"}')).toThrow(/array/);
+    expect(() => parseRepoConfig('{"tools":["config-home","config-home"]}')).toThrow(/twice/);
+    expect(() => parseRepoConfig('{"baseline":""}')).toThrow(/non-empty/);
+  });
+  test("CLI: bad config exits 2 in every mode", () => {
+    const dir = repo({ "plumbline.json": '{"tools":["nope"]}', "a.ts": 'const ip = "10.20.0.1";' });
+    for (const args of [["check", dir], ["staged", dir], ["added", dir, "a.ts"]]) {
+      const r = cli(args, "x");
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain('unknown tool "nope"');
+    }
+  });
+  test("CLI: the baseline named in plumbline.json is used, and --baseline wins", () => {
+    const dir = repo({ "a.ts": 'const ip = "10.20.0.1";' }, { commit: true });
+    expect(cli(["check", dir]).status).toBe(1);
+    expect(cli(["check", dir, "--write-baseline", join(dir, "plumbline.baseline.json")]).status).toBe(0);
+    writeFileSync(join(dir, "plumbline.json"), '{"baseline":"plumbline.baseline.json"}');
+    expect(cli(["check", dir]).status).toBe(0);
+    writeFileSync(join(dir, "empty.json"), "[]\n");
+    expect(cli(["check", dir, "--baseline", join(dir, "empty.json")]).status).toBe(1);
+    writeFileSync(join(dir, "plumbline.json"), '{"baseline":"missing.json"}');
+    expect(cli(["check", dir]).status).toBe(2);
+  });
+  test("CLI: with config-home turned off, every mode passes quietly", () => {
+    const dir = repo({ "plumbline.json": '{"tools":[]}', "a.ts": 'const ip = "10.20.0.1";' }, { commit: true });
+    expect(cli(["check", dir]).status).toBe(0);
+    write(dir, { "b.ts": 'const ip = "10.20.0.2";' });
+    g(dir, "add", "b.ts");
+    expect(cli(["staged", dir, "--block"]).status).toBe(0);
+    const r = cli(["added", dir, "c.ts"], 'const ip = "10.20.0.3";');
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual([]);
   });
 });

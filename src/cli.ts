@@ -1,24 +1,27 @@
 #!/usr/bin/env bun
-// config-home CLI.
+// plumbline CLI.
 //
-//   config-home check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f]
+//   plumbline check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f]
 //       CI. Scans tracked files. Exits 1 when a warn-tier hit is not in the baseline. Advisory lines never fail.
-//   config-home staged [repo] [--block] [--extra-directives f]
+//   plumbline staged [repo] [--block] [--extra-directives f]
 //       pre-commit. Added lines of staged files, warn-tier rules. Warns and passes unless --block.
-//   config-home added <repo> <file> < text
+//   plumbline added <repo> <file> < text
 //       write-time guard. Prints a JSON array of warn-tier hits for the new text of one file.
+//
+// plumbline.json at the repo root picks the tools and the default baseline (src/config.ts). --baseline wins.
 //
 // Exit codes: 0 clean (or warn-only staged), 1 new warn-tier hits, 2 usage error or the check could not run.
 // Terminal output names rule, file, line and the matched value only; source lines appear only in --json
 // and `added` output, which go to local consumers, so a CI log never carries a neighbouring secret.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { check, checkAdded, checkStaged, newSinceBaseline, parseBaseline, repoDirectives, isRegistryText, type Hit } from "./engine";
+import { loadRepoConfig, ConfigError } from "./config";
 import pkg from "../package.json" with { type: "json" };
 
 const FIX_HINT =
   "Move the value into the config home (with its default) or a host override file. If this file is a\n" +
-  "deliberate table of host values, mark it with a `config-home: registry` comment.";
-const USAGE = "usage: config-home check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f] | staged [repo] [--block] [--extra-directives f] | added <repo> <file> < text | --version";
+  "deliberate table of host values, mark it with a `plumbline: registry` comment.";
+const USAGE = "usage: plumbline check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f] | staged [repo] [--block] [--extra-directives f] | added <repo> <file> < text | --version";
 class Usage extends Error {}
 
 function parseArgs(args: string[]) {
@@ -48,16 +51,21 @@ function main(argv: string[]): number {
   const extraDirectives = values.get("--extra-directives");
   if (extraDirectives && !existsSync(extraDirectives)) throw new Usage(`directives file not found: ${extraDirectives}`);
 
+  if (!["check", "staged", "added"].includes(cmd ?? "")) throw new Usage(cmd ? `unknown command ${cmd}` : "missing command");
+  const repo = positional[0] ?? ".";
+  const cfg = loadRepoConfig(repo);
+  const on = cfg.tools.includes("config-home");
+
   if (cmd === "check") {
-    const repo = positional[0] ?? ".";
+    if (!on) { console.log(`plumbline check: ${repo}  no tools enabled in ${cfg.source}`); return 0; }
     const r = check(repo, { extraDirectives });
     const wb = values.get("--write-baseline");
     if (wb) {
       writeFileSync(wb, JSON.stringify(r.hits.map((h) => h.fp).sort(), null, 1) + "\n");
-      console.log(`config-home: wrote ${wb} (${r.hits.length} hits)`);
+      console.log(`plumbline: wrote ${wb} (${r.hits.length} hits)`);
       return 0;
     }
-    const base = values.get("--baseline");
+    const base = values.get("--baseline") ?? cfg.baseline;
     if (base && !existsSync(base)) throw new Usage(`baseline not found: ${base}`);
     const hits = base ? newSinceBaseline(r.hits, parseBaseline(readFileSync(base, "utf8"))) : r.hits;
     const warn = hits.filter((h) => h.tier === "warn");
@@ -67,7 +75,7 @@ function main(argv: string[]): number {
     }
     const by = new Map<string, Hit[]>();
     for (const h of hits) by.set(h.rule, [...(by.get(h.rule) ?? []), h]);
-    console.log(`config-home check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}${base ? "  (new since baseline)" : ""}`);
+    console.log(`plumbline check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}${base ? "  (new since baseline)" : ""}`);
     for (const [rule, hs] of [...by].sort()) console.log(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
     for (const h of warn) console.log(`  NEW ${h.rule} ${where(h)}  ${h.literal}`);
     if (warn.length) console.log(FIX_HINT);
@@ -75,28 +83,30 @@ function main(argv: string[]): number {
   }
 
   if (cmd === "staged") {
-    const hs = checkStaged(positional[0] ?? ".", { extraDirectives });
-    for (const h of hs) console.error(`config-home: ${h.rule} ${where(h)}: ${h.literal}`);
-    if (hs.length) console.error(`config-home: ${hs.length} hard-coded value(s) added.\n${FIX_HINT}`);
+    if (!on) return 0;
+    const hs = checkStaged(repo, { extraDirectives });
+    for (const h of hs) console.error(`plumbline: ${h.rule} ${where(h)}: ${h.literal}`);
+    if (hs.length) console.error(`plumbline: ${hs.length} hard-coded value(s) added.\n${FIX_HINT}`);
     return hs.length && flags.has("--block") ? 1 : 0;
   }
 
   if (cmd === "added") {
-    const [repo, file] = positional;
-    if (!repo || !file) throw new Usage("added needs <repo> <file>");
+    const file = positional[1];
+    if (!positional[0] || !file) throw new Usage("added needs <repo> <file>");
+    if (!on) { console.log("[]"); return 0; }
     const d = repoDirectives(repo, { extraDirectives });
     const text = readFileSync(0, "utf8");
     console.log(JSON.stringify(checkAdded(file, text, { directives: d, registry: d.registries.has(file) || isRegistryText(file, text) })));
     return 0;
   }
-
-  throw new Usage(cmd ? `unknown command ${cmd}` : "missing command");
+  return 0;
 }
 
 try {
   process.exitCode = main(process.argv.slice(2));
 } catch (e) {
-  if (e instanceof Usage) console.error(`config-home: ${e.message}\n${USAGE}`);
+  if (e instanceof Usage) console.error(`plumbline: ${e.message}\n${USAGE}`);
+  else if (e instanceof ConfigError) console.error(`plumbline: ${e.message}`);
   else console.error(e instanceof Error ? e.message : String(e));
   process.exitCode = 2;
 }
