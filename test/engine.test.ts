@@ -320,8 +320,8 @@ describe("plumbline.json", () => {
   test("a typo stops the run instead of turning a check off", () => {
     expect(() => parseRepoConfig("{")).toThrow(/not valid JSON/);
     expect(() => parseRepoConfig("[]")).toThrow(/JSON object/);
-    expect(() => parseRepoConfig('{"tool":["config-home"]}')).toThrow(/unknown key "tool"/);
-    expect(() => parseRepoConfig('{"tools":["confighome"]}')).toThrow(/unknown tool "confighome"/);
+    expect(() => parseRepoConfig('{"tool":["config-home"]}')).toThrow(/has an unknown key \(known/);
+    expect(() => parseRepoConfig('{"tools":["confighome"]}')).toThrow(/has an unknown tool/);
     expect(() => parseRepoConfig('{"tools":"config-home"}')).toThrow(/array/);
     expect(() => parseRepoConfig('{"tools":["config-home","config-home"]}')).toThrow(/twice/);
     expect(() => parseRepoConfig('{"baseline":""}')).toThrow(/non-empty/);
@@ -331,7 +331,7 @@ describe("plumbline.json", () => {
     for (const args of [["check", dir], ["staged", dir], ["added", dir, "a.ts"]]) {
       const r = cli(args, "x");
       expect(r.status).toBe(2);
-      expect(r.stderr).toContain('unknown tool "nope"');
+      expect(r.stderr).toContain('has an unknown tool');
     }
   });
   test("CLI: the baseline named in plumbline.json is used, and --baseline wins", () => {
@@ -400,7 +400,7 @@ describe("plumbline.json hosts (v0.1.5)", () => {
   test("validates the hosts block", () => {
     expect(parseRepoConfig('{"hosts":{"env":"CI_HOSTS","file":"~/h","dir":"$D/hosts","names":["a-1"],"required":true}}').hosts).toEqual({ env: "CI_HOSTS", file: "~/h", dir: "$D/hosts", names: ["a-1"], required: true });
     expect(() => parseRepoConfig('{"hosts":[]}')).toThrow(/must be an object/);
-    expect(() => parseRepoConfig('{"hosts":{"envv":"X"}}')).toThrow(/unknown key "hosts.envv"/);
+    expect(() => parseRepoConfig('{"hosts":{"envv":"X"}}')).toThrow(/"hosts" has an unknown key/);
     expect(() => parseRepoConfig('{"hosts":{"env":"not a name"}}')).toThrow(/environment variable name/);
     expect(() => parseRepoConfig('{"hosts":{"names":["bad name"]}}')).toThrow(/host names/);
     expect(() => parseRepoConfig('{"hosts":{"required":"yes"}}')).toThrow(/true, false or "ci"/);
@@ -462,7 +462,7 @@ describe("plumbline.json hosts (v0.1.5)", () => {
     expect(bare(["check", sshRepo({ hosts: { file: "~/missing.toml", table: "hosts" } })], { HOME: home }).status).toBe(0); // no file: no names
     const bad = bare(["check", sshRepo({ hosts: { file: "~/fleet.toml", table: "nodes" } })], { HOME: home });
     expect(bad.status).toBe(2);
-    expect(bad.stderr).toContain('has no table "nodes"');
+    expect(bad.stderr).toContain('has no table at the configured hosts.table');
     expect(() => parseRepoConfig('{"hosts":{"table":"hosts"}}')).toThrow(/needs "hosts.file"/);
     expect(() => parseRepoConfig('{"hosts":{"file":"h.txt","table":"hosts"}}')).toThrow(/\.toml or \.json/);
     expect(() => parseRepoConfig('{"hosts":{"file":"h.toml","table":"a..b"}}')).toThrow(/dotted path/);
@@ -728,10 +728,17 @@ describe("v0.1.9 closure", () => {
       [`{"hosts":{"file":"${join(d, "hostsdir")}"}}`, /plumbline: plumbline\.json: hosts\.file is not a regular file/],
       ['{"hosts":{"file":"/srv/skyforge-list","required":true}}', /plumbline: plumbline\.json: hosts\.required is set .*hosts\.file\)/],
       ['{"hosts": skyforge}', /plumbline: plumbline\.json: not valid JSON\n/],
+      ['{"/home/skyforge/x": 1}', /plumbline: plumbline\.json: has an unknown key \(known/],
+      ['{"hosts":{"skyforge":1}}', /plumbline: plumbline\.json: "hosts" has an unknown key/],
+      ['{"tools":["skyforge"]}', /plumbline: plumbline\.json: "tools" has an unknown tool/],
+      ['{"baseline":"/srv/skyforge/base.json"}', /baseline file not found \(plumbline\.json "baseline"\)/],
+      [`{"hosts":{"file":"${join(d, "fleet.toml")}","table":"skyforge"}}`, /hosts\.file has no table at the configured hosts\.table/],
     ];
+    writeFileSync(join(d, "fleet.toml"), "[hosts]\n");
     for (const [json, want] of cases) {
       const r = repo({ "plumbline.json": json });
-      const out = spawnSync("bun", [CLI, "check", r], { encoding: "utf8", env: { ...process.env, PLUMBLINE_HOSTS: "", PLUMBLINE_CONFIG: "", XDG_CONFIG_HOME: "/nonexistent" } });
+      // Isolated like bare(): no inherited PLUMBLINE_HOSTS* or user config can satisfy hosts.required.
+      const out = spawnSync(process.execPath, [CLI, "check", r], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent" } });
       expect(out.status).toBe(2);
       expect(out.stderr).toMatch(want);
       expect(out.stderr).not.toMatch(/skyforge|pl-err|plumbline-test-/);
