@@ -62,7 +62,7 @@ function main(argv: string[]): number {
   if (cmd === "--version" || cmd === "version") { console.log(pkg.version); return 0; }
   const { values, flags, positional } = parseArgs(rest);
   const extraDirectives = values.get("--extra-directives");
-  if (extraDirectives && !existsSync(extraDirectives)) throw new Usage(`directives file not found: ${extraDirectives}`);
+  if (extraDirectives && !existsSync(extraDirectives)) throw new Usage("directives file not found (--extra-directives)");
 
   if (!["check", "staged", "added"].includes(cmd ?? "")) throw new Usage(cmd ? `unknown command ${cmd}` : "missing command");
   const repo = positional[0] ?? ".";
@@ -83,7 +83,7 @@ function main(argv: string[]): number {
       return 0;
     }
     const base = values.get("--baseline") ?? cfg.baseline;
-    if (base && !existsSync(base)) throw new Usage(`baseline not found: ${base}`);
+    if (base && !existsSync(base)) throw new Usage(`baseline file not found (${values.has("--baseline") ? "--baseline" : "plumbline.json \"baseline\""})`);
     const hits = base ? newSinceBaseline(r.hits, parseBaseline(readRegularFile(base, "baseline"))) : r.hits;
     const warn = hits.filter((h) => h.tier === "warn");
     if (flags.has("--json")) {

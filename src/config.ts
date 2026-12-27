@@ -64,12 +64,12 @@ export function parseRepoConfig(text: string, where = CONFIG_FILE): RepoConfig {
   }
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new ConfigError(`${source}: must be a JSON object`);
   const o = v as Record<string, unknown>;
-  for (const k of Object.keys(o)) if (!["$schema", "tools", "baseline", "hosts"].includes(k)) throw new ConfigError(`${source}: unknown key "${k}"`);
+  for (const k of Object.keys(o)) if (!["$schema", "tools", "baseline", "hosts"].includes(k)) throw new ConfigError(`${source}: has an unknown key (known: $schema, tools, baseline, hosts)`);
   let tools: Tool[] = [...DEFAULTS.tools];
   if ("tools" in o) {
     const t = o.tools;
     if (!Array.isArray(t) || !t.every((x) => typeof x === "string")) throw new ConfigError(`${source}: "tools" must be an array of tool names`);
-    for (const x of t) if (!(TOOLS as readonly string[]).includes(x)) throw new ConfigError(`${source}: unknown tool "${x}" (known: ${TOOLS.join(", ")})`);
+    for (const x of t) if (!(TOOLS as readonly string[]).includes(x)) throw new ConfigError(`${source}: "tools" has an unknown tool (known: ${TOOLS.join(", ")})`);
     if (new Set(t).size !== t.length) throw new ConfigError(`${source}: "tools" lists a tool twice`);
     tools = t as Tool[];
   }
@@ -108,8 +108,8 @@ function parseHosts(v: unknown, source: string, user = false): HostsConfig {
     } else if (k === "required") {
       throw new ConfigError(`${source}: "hosts.required" belongs in the repo's plumbline.json, not the user config`);
     } else {
-      // A user config is private, so its stray key is not echoed (it could be a host name typed in the wrong place).
-      const which = user ? "an unknown key" : `unknown key "hosts.${k}"`;
+      // A stray key is never echoed: it could be a host name or path typed in the wrong place, and errors print before masking.
+      const which = "an unknown key";
       throw new ConfigError(`${source}: "hosts" has ${which} (known: names, env, file, dir, table${user ? "" : ", required"})`);
     }
   }
@@ -155,7 +155,7 @@ function tableKeys(file: string, path: string, source: string): string[] {
     throw new ConfigError(`${source}: hosts.file does not parse as ${/\.toml$/i.test(file) ? "TOML" : "JSON"}`);
   }
   for (const k of path.split(".")) v = isPlainRecord(v) && Object.hasOwn(v, k) ? v[k] : undefined;
-  if (!isPlainRecord(v)) throw new ConfigError(`${source}: hosts.file has no table "${path}"`);
+  if (!isPlainRecord(v)) throw new ConfigError(`${source}: hosts.file has no table at the configured hosts.table`);
   return Object.keys(v);
 }
 

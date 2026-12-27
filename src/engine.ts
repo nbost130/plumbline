@@ -398,7 +398,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
 
 // A FIFO or device named where a file is expected would block readFileSync forever; refuse it instead.
 export function readRegularFile(p: string, what: string): string {
-  if (!statSync(p).isFile()) throw new Error(`${what} is not a regular file: ${p}`);
+  if (!statSync(p).isFile()) throw new Error(`${what} is not a regular file`);
   return readFileSync(p, "utf8");
 }
 
