@@ -150,7 +150,7 @@ export function stripComments(file: string, text: string): string[] {
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
         if (c === "/") {
           const before = line.trimEnd().slice(-12);
-          const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i)) : null;
+          const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i, i + 2000)) : null;
           if (m) { line += m[0]; i += m[0].length - 1; continue; }
         }
         if (typeof top === "number") {
@@ -297,6 +297,7 @@ function isPatternWord(args: string[], word: string): boolean {
 // for, not passed. Reads the line as a shell would, so `$(...)` and backticks are commands of their own.
 function inSearchPattern(s: string, at: number): boolean {
   type Frame = { words: string[]; word: string; q: string; from: number; tick: boolean };
+  if (!/grep|rg/.test(s)) return false; // nothing to search for: skip the walk
   let f: Frame = { words: [], word: "", q: "", from: 0, tick: false };
   const outer: Frame[] = [];
   const endWord = () => { if (f.word) f.words.push(f.word); f.word = ""; };
