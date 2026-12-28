@@ -926,4 +926,39 @@ describe("D3 repeated endpoints", () => {
     const prose = 'const help = "the server used to listen on db.example:5432";\n';
     expect(d3(repo({ "src/a.ts": prose, "src/b.ts": prose, "src/c.ts": prose }))).toHaveLength(3);
   });
+  const found = (text: string) => [...new Set(lits(d3(repo({ "src/a.ts": text, "src/b.ts": text, "src/c.ts": text }))))].sort();
+  test("D3 a very large group never changes the exit code", () => {
+    const text = 'const u = "db.example:5432", h = process.env.DB_HOST ?? "x", ip = "10.20.0.1";\n'.repeat(25_000);
+    const dir = repo({ "src/a.ts": text, "src/b.ts": text, "src/c.ts": text });
+    // A small JSC stack makes a 20k-argument spread overflow, so the fixture can stay small.
+    const r = spawnSync(process.execPath, [CLI, "check", dir], { encoding: "utf8", maxBuffer: 1 << 26, env: { ...process.env, BUN_JSC_maxPerThreadStackUsage: "200000" } });
+    expect([r.status, r.stderr]).toEqual([1, ""]);
+    expect(r.stdout).toContain("advisory D3-repeated-endpoint: 75000");
+  }, 30_000);
+  test("D3 takes no reference to a source file of another language as a target", () => {
+    expect(found('log("engine.hpp:308 App.java:40 main.tf:12 View.vue:30 a.kt:11");\n')).toEqual([]);
+  });
+  test("D3 a host never borrows the port of the next object or mapping", () => {
+    const text = [
+      'x = [\n  { host: "a.example" },\n  { port: 5432 },\n];', 'x = {\n  host: "b.example",\n};\ny = { port: 5432 };',
+      'host: "c.example"\n\nport: 5432', 'd:\n  host: "d.example"\ne:\n  port: 5432', 'host = "e.example"\nhost = "f.example"\nport = 5432',
+      'x = { host: "g.example", tls: { on: true },\n  port: 5432 };', 'x = { port: 5432, host: "h.example" };',
+    ].join("\n\n");
+    expect(found(text)).toEqual(["f.example:5432", "g.example:5432", "h.example:5432"]);
+  });
+  test("D3 a numeric host must be a whole IPv4 address", () => {
+    expect(found('v("1.2.3:40 999.1.1.1:80 1.2.3.4.5:80 127.0.0.1:5432");\n')).toEqual(["127.0.0.1:5432"]);
+  });
+  test("D3 skips the value of an image key", () => {
+    expect(found('image: example.tool:16\n- image: "registry.example:5000/img:tag"\nurl: db.example:5432\n')).toEqual(["db.example:5432"]);
+  });
+  test("D3 reads only the authority of a URL", () => {
+    expect(found('v("https://db.example:5432/path/artifact.example:2026?q=other.example:2027");\n')).toEqual(["db.example:5432"]);
+  });
+  test("D3 a long line of distinct candidates builds no hit until a group reaches 3 files", () => {
+    const dir = repo({ "src/a.ts": `v("${Array.from({ length: 16_000 }, (_, i) => `h${i}.example:5432`).join(" ")}");\n` });
+    const start = performance.now();
+    expect(d3(dir)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(3000);
+  }, 30_000);
 });

@@ -92,7 +92,7 @@ function main(argv: string[]): number {
       return warn.length ? 1 : 0;
     }
     const by = new Map<string, Hit[]>();
-    for (const h of hits) by.set(h.rule, [...(by.get(h.rule) ?? []), h]);
+    for (const h of hits) { const a = by.get(h.rule); if (a) a.push(h); else by.set(h.rule, [h]); }
     out(`plumbline check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}  hosts=${hosts.length}${base ? "  (new since baseline)" : ""}`);
     for (const [rule, hs] of [...by].sort()) out(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
     for (const h of warn) out(`  NEW ${h.rule} ${where(h)}  ${h.literal}`);

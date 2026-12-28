@@ -375,26 +375,50 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
 }
 
 // D3: the connection targets on each line, as host:port inside one literal, or as a quoted `host` with a
-// `port` on that line or the next three. A host that ends in a file extension is a file:line reference.
+// `port` in the same object, on that line or the next three. A host that ends in a file extension is a file:line reference.
 const D3_HOST = String.raw`(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)`;
 // The last lookahead drops `user.name:1234@host`, where the digits are a password.
 const D3_INLINE = new RegExp(String.raw`(?<![\w.-])(${D3_HOST}):(\d{2,5})(?!\w)(?![^\s"'\`/?#]{0,128}@)`, "gi");
 const D3_HOST_KEY = new RegExp(String.raw`\bhost(?:name)?\s*[:=]\s*["'\`](${D3_HOST})["'\`]`, "i");
 const D3_PORT_KEY = /\bport\s*[:=]\s*(?:Number\(\s*)?["'`]?(\d{2,5})\b/i;
-const D3_FILE_EXT = /\.(mdx?|txt|[mc]?[tj]s|[tj]sx|jsonc?|py|sh|bash|zsh|ya?ml|toml|sql|rs|go|rb|lock|log|html|css|service|timer|socket|path|conf|nft|env)$/i;
-function endpoints(lines: string[]): { line: number; target: string }[] {
+const D3_FILE_EXT = /\.(mdx?|txt|[mc]?[tj]s|[tj]sx|jsonc?|py|sh|bash|zsh|ya?ml|toml|sql|rs|go|rb|c|h|cc|hh|cpp|hpp|cxx|java|kts?|swift|cs|php|scala|lua|dart|vue|svelte|scss|xml|ini|cfg|properties|gradle|tf|proto|lock|log|html|css|service|timer|socket|path|conf|nft|env)$/i;
+// The inline form does not read `image:` tags, or anything after the authority of a URL.
+const d3Inline = (ln: string) => ln.replace(/(\bimage["']?\s*:\s*)["']?[^\s"',}]+/gi, "$1").replace(/(:\/\/[^\s"'`\/?#]*)[\/?#][^\s"'`]*/g, "$1");
+// The host key's own object or mapping, four lines at most: from the bracket that opens it on this line to
+// the one that closes it, a blank line, a dedent or another host key.
+function d3Own(lines: string[], raw: string[], i: number, at: number): string {
+  let from = at;
+  for (let depth = 0; from > 0; from--) {
+    const c = lines[i][from - 1];
+    if (c === "}" || c === "]") depth++;
+    else if ((c === "{" || c === "[") && depth-- === 0) break;
+  }
+  let out = "", depth = 0;
+  for (let j = i; j < Math.min(i + 4, lines.length); j++) {
+    const ln = j === i ? lines[i].slice(from) : lines[j];
+    if (j > i && !raw[j].trim()) break;
+    if (j > i && ln.trim() && (ln.search(/\S/) < lines[i].search(/\S/) || D3_HOST_KEY.test(ln))) break;
+    for (let k = 0; k < ln.length; k++) {
+      if (ln[k] === "{" || ln[k] === "[") depth++;
+      else if ((ln[k] === "}" || ln[k] === "]") && depth-- === 0) return out + ln.slice(0, k);
+    }
+    out += ln + "\n";
+  }
+  return out;
+}
+function endpoints(lines: string[], raw: string[]): { line: number; target: string }[] {
   const out: { line: number; target: string }[] = [];
   const seen = new Set<string>();                        // one site per target and line: D3 counts files
   const add = (line: number, host: string, port: number) => {
-    if (port < 10 || port > 65535 || D3_FILE_EXT.test(host) || /^\d+\.\d+$/.test(host)) return;
+    if (port < 10 || port > 65535 || D3_FILE_EXT.test(host) || (/^[\d.]+$/.test(host) && !(host.split(".").length === 4 && host.split(".").every((o) => Number(o) <= 255)))) return;
     const target = `${host.toLowerCase()}:${port}`;
     if (!seen.has(`${line} ${target}`)) { seen.add(`${line} ${target}`); out.push({ line, target }); }
   };
   lines.forEach((ln, i) => {
-    for (const m of ln.matchAll(D3_INLINE)) add(i + 1, m[1], Number(m[2]));
+    for (const m of d3Inline(ln).matchAll(D3_INLINE)) add(i + 1, m[1], Number(m[2]));
     const h = D3_HOST_KEY.exec(ln);
     if (!h) return;
-    const p = lines.slice(i, i + 4).map((l) => D3_PORT_KEY.exec(l)).find(Boolean);
+    const p = D3_PORT_KEY.exec(d3Own(lines, raw, i, h.index));
     if (p) add(i + 1, h[1], Number(p[1]));
   });
   return out;
@@ -435,15 +459,15 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   const unitDeclared = new Set<string>();          // declared by a unit's Environment= (the consumer may be external)
   const shellBare = new Set<string>();             // shell keys only ever read bare ($K): could be inherited locals, not env
   const shellDefaulted = new Set<string>();        // shell keys read with ${K:-v} / ${K:=v} / ${K:?}: an override point
-  const targets = new Map<string, Hit[]>();        // host:port -> sites outside homes and registries
+  const targets = new Map<string, { file: string; line: number; raw: string }[]>(); // host:port -> sites; hits are built only for repeats
 
   for (const [f, text] of texts) {
     const rawLines = text.split("\n");
     const lines = stripComments(f, text);
     const envFormat = isEnvFormat(f, d);
-    hits.push(...warnHits(f, text, d, rules));
-    if (!envFormat && !isHome(f) && !d.registries.has(f)) for (const e of endpoints(lines)) {
-      const a = targets.get(e.target) ?? []; a.push(mkHit("D3-repeated-endpoint", "advisory", f, e.line, rawLines[e.line - 1] ?? "", e.target)); targets.set(e.target, a);
+    for (const h of warnHits(f, text, d, rules)) hits.push(h);  // never push(...many): it overflows the stack
+    if (!envFormat && !isHome(f) && !d.registries.has(f)) for (const e of endpoints(lines, rawLines)) {
+      const a = targets.get(e.target) ?? []; a.push({ file: f, line: e.line, raw: rawLines[e.line - 1] ?? "" }); targets.set(e.target, a);
     }
     const isShell = /\.(sh|bash|zsh)$|(^|\/)(bin|host|ops|scripts?)\/[^/.]+$|\.service$|\.timer$/.test(f) || envFormat;
     const readRes = isShell ? [SH_READ] : /\.py$/.test(f) ? [PY_READ] : [JS_READ];
@@ -481,8 +505,8 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
       }
     });
   }
-  for (const [, defs] of defaults) if (new Set(defs.map((x) => x.file)).size > 1) hits.push(...defs);
-  for (const [, sites] of targets) if (new Set(sites.map((x) => x.file)).size >= 3) hits.push(...sites);
+  for (const [, defs] of defaults) if (new Set(defs.map((x) => x.file)).size > 1) for (const h of defs) hits.push(h);
+  for (const [target, sites] of targets) if (new Set(sites.map((x) => x.file)).size >= 3) for (const s of sites) hits.push(mkHit("D3-repeated-endpoint", "advisory", s.file, s.line, s.raw, target));
   // K: dead and undeclared keys (only meaningful where the repo declares keys at all)
   if (declared.size) {
     for (const [k, at] of declared) {
