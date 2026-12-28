@@ -117,6 +117,11 @@ export const OS_ENV = /^(HOME|PATH|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TMP|TEMP
 export const GENERIC_IPS = new Set(["10.0.0.1", "172.16.0.1", "192.168.1.1", "192.168.0.1", "100.100.100.100", "10.0.0.0", "100.64.0.0", "172.16.0.0", "192.168.0.0"]);
 
 // ── Comment stripping (strings are kept: host literals live in strings) ──────────────────────────
+// A `/` opens a regex literal only where an operand is expected; elsewhere it divides or closes a JSX
+// tag, and after TypeScript's postfix `!`. The closing `/` may not be followed by `/`, `*`, a quote or a
+// non-flag letter, so a division misread never eats into a comment or a string.
+const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|(?<![\w$)\]!}"'`])!+|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
+const REGEX_LITERAL = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/(?![*/])(?=([dgimsuvy]*))\1(?![\w$"'`])/;
 export function stripComments(file: string, text: string): string[] {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
   const out: string[] = [];
@@ -127,6 +132,7 @@ export function stripComments(file: string, text: string): string[] {
   for (const raw of text.split("\n")) {
     let line = "";
     let q: string | null = null;           // an open '...' or "..." string; these never span lines
+    let end = 0;                           // just past the last code token in `raw`: the regex lookbehind
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i], n = raw[i + 1];
       const top = stack[stack.length - 1];
@@ -135,15 +141,20 @@ export function stripComments(file: string, text: string): string[] {
       if (jsLike && top === "tpl") {
         line += c;
         if (c === "\\") { line += n ?? ""; i++; }
-        else if (c === "`") stack.pop();
-        else if (c === "$" && n === "{") { line += n; i++; stack.push(0); }
+        else if (c === "`") { stack.pop(); end = i + 1; }
+        else if (c === "$" && n === "{") { line += n; i++; stack.push(0); end = i + 1; }
         continue;
       }
-      if (c === '"' || c === "'") { q = c; line += c; continue; }
+      if (c === '"' || c === "'") { q = c; line += c; end = i + 1; continue; }
       if (jsLike) {
-        if (c === "`") { stack.push("tpl"); line += c; continue; }
+        if (c === "`") { stack.push("tpl"); line += c; end = i + 1; continue; }
         if (c === "/" && n === "/") break;
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
+        if (c === "/") {
+          const before = raw.slice(Math.max(0, end - 12), end); // never reread `line`: that is quadratic
+          const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i, i + 2000)) : null;
+          if (m) { line += m[0]; i += m[0].length - 1; end = i + 1; continue; }
+        }
         if (typeof top === "number") {
           if (c === "{") stack[stack.length - 1] = top + 1;
           else if (c === "}") { if (top === 0) stack.pop(); else stack[stack.length - 1] = top - 1; }
@@ -151,6 +162,7 @@ export function stripComments(file: string, text: string): string[] {
       } else if (c === "`") { q = c; line += c; continue; }
       else if (c === "#" && (i === 0 || /\s/.test(raw[i - 1]))) break;
       line += c;
+      if (c !== " " && c !== "\t") end = i + 1;
     }
     out.push(line);
   }
@@ -170,7 +182,8 @@ export function lineRules(hosts: string[]): LineRule[] {
     { rule: "H1-home-path", re: /(?<![\w$.{])\/(?:Users|home)\/(?!<)[A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9_-]/g, keep: (l) => !/^\/(?:Users|home)\/(?:your_user|runner|linuxbrew|user|example|shared)(?![A-Za-z0-9_-])/i.test(l) },
     // Not followed by another digit or octet, or by a CIDR suffix (/8, /24); a URL path is still a hit.
     { rule: "H2-private-ip", re: /(?<![\d.\w])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d|\/(?:3[0-2]|[12]?\d)(?![\w.-]))/g, keep: validIp },
-    { rule: "H2-private-ip", re: /(?<=\/\/|@)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d)/g, keep: validIp },
+    // The URL authority form: the `//` must not follow a host, port or path, where it is only a doubled slash.
+    { rule: "H2-private-ip", re: /(?<=(?<![\w.%~\]\/-])\/\/|@)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d)/g, keep: validIp },
     { rule: "H3-fleet-host", re: new RegExp(`[a-z0-9-]+\\.[a-z0-9-]+\\.ts\\.net\\b${fleet}`, "gi") },
   ];
 }
@@ -211,6 +224,8 @@ const DIRECTIVE = /^[ \t]*(#|\/\/|--|\/\*|\*)[ \t]*plumbline:[ \t]*(home|registr
 const PATH_ARG = /^[\w.@/-]+$/;
 const FLAG_ARG = /^--[a-z][a-z0-9-]*$/;
 // Only lines that are entirely comment count: a directive-looking line inside a string is not one.
+// The identity of an external directives file: no tracked path can hold a NUL.
+const externalId = (path: string) => `\0${basename(path)}`;
 // `as` is the identity file-scoped directives (home, registry, installed-as) attach to; it defaults to
 // `file`, whose extension picks the comment syntax. An external directives file gets an identity that
 // cannot equal a repo path, so its registry marker never exempts a repo file of the same name.
@@ -265,9 +280,8 @@ function git(repo: string, args: string[], ok: number[] = [0], timeoutMs?: numbe
 export const scannable = (f: string) => (CODE.test(f) || ENV_FORMAT.test(f) || CONVENTION_HOME.test(f)) && !TEST.test(f) && !GEN.test(f) && !DOCS.test(f);
 const isEnvFormat = (f: string, d: Directives) => ENV_FORMAT.test(f) || basename(f) === "config.env" || d.installedAs.some((x) => x.file === f);
 
-// True when position `at` sits inside a quoted argument of a grep or rg command on this line: there the
-// flag text is a pattern being searched for, not a flag being passed.
-function inSearchPattern(ln: string, at: number): boolean {
+// v0.1.9's reading, kept as a second condition: a flag it reported is never skipped now.
+function quotedAfterGrep(ln: string, at: number): boolean {
   const cmd = /(?:^|[\s;|&(])(?:e|f)?grep\b|(?:^|[\s;|&(])rg\b/g;
   let m: RegExpExecArray | null, start = -1;
   while ((m = cmd.exec(ln)) && m.index < at) start = m.index;
@@ -275,6 +289,65 @@ function inSearchPattern(ln: string, at: number): boolean {
   let q: string | null = null;
   for (let i = start; i < at; i++) { const c = ln[i]; if (q) { if (c === q) q = null; } else if (c === "'" || c === '"') q = c; }
   return q !== null;
+}
+
+// The index of the command word: past shell keywords, a YAML key, VAR=value and wrappers with their options.
+function commandWord(words: string[]): number {
+  let i = 0, wrapped = false;
+  for (; i < words.length; i++) {
+    const w = words[i];
+    if (/^(xargs|sudo|env|command|exec|git)$/.test(w)) wrapped = true;
+    else if (wrapped && /^-[nILPduC]$/.test(w) && !/^([ef]?grep|rg)$/.test(words[i + 1] ?? "")) i++;
+    else if (!(/^(if|then|elif|else|while|until|do|time|!|\{|-|RUN|[\w-]+:|[A-Za-z_]\w*\+?=.*)$/.test(w) || (wrapped && w.startsWith("-")))) break;
+  }
+  return i;
+}
+
+// Whether the word being read after `args` (a grep or rg command's words so far) is a search pattern:
+// the value of -e/--regexp, or else the first operand.
+function isPatternWord(args: string[], word: string, rg: boolean): boolean {
+  let explicit = false, operands = 0, options = true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!options || !/^-./.test(a)) operands++;
+    else if (a === "--") options = false;
+    else if (/^(-[^-]*e|--regexp)$/.test(a)) { if (i === args.length - 1) return true; explicit = true; i++; }
+    else if (/^--regexp=/.test(a)) explicit = true;
+    else if (/^(-[^-]*f|--file)$/.test(a)) { explicit = true; i++; }
+    else if (/^(-[^-]*[mABCdDgtTMj]|--(max-count|glob|iglob|type|type-not|context|after-context|before-context|include|exclude|exclude-dir|exclude-from|ignore-file|label|max-depth|max-columns|max-filesize|replace|encoding|sort|sortr|threads|type-add|pre|pre-glob))$/.test(a) || (rg && /^-[^-]*[rE]$/.test(a))) i++;
+  }
+  return /^(-[^-]*e|--regexp=)/.test(word) || (!explicit && operands === 0);
+}
+
+// True when position `at` sits inside a quoted grep or rg pattern: there the flag text is being searched
+// for, not passed. Reads the line as a shell would, so `$(...)` and backticks are commands of their own.
+function inSearchPattern(s: string, at: number): boolean {
+  type Frame = { words: string[]; word: string; q: string; from: number; tick: boolean };
+  let f: Frame = { words: [], word: "", q: "", from: 0, tick: false };
+  const outer: Frame[] = [];
+  const endWord = () => { if (f.word) f.words.push(f.word); f.word = ""; };
+  for (let i = 0; i < at; i++) {
+    const c = s[i];
+    if (c === "\\" && f.q !== "'") f.word += s[++i] ?? "";
+    else if (f.q === "'") { if (c === f.q) f.q = ""; else f.word += c; }
+    else if (outer.length && !f.q && c === (f.tick ? "`" : ")")) f = outer.pop()!;
+    else if ((c === "$" && s[i + 1] === "(") || c === "`" || (c === "(" && !f.q)) {
+      outer.push(f);
+      f = { words: [], word: "", q: "", from: 0, tick: c === "`" };
+      if (c === "$") i++;
+    } else if (f.q) { if (c === f.q) f.q = ""; else f.word += c; }
+    else if (c === '"' || c === "'") { f.q = c; f.from = i + 1; }
+    else if (/[;|&)]/.test(c)) { f.words = []; f.word = ""; }
+    else if (/\s/.test(c)) endWord();
+    else f.word += c;
+  }
+  if (!f.q) return false;
+  const cmd = commandWord(f.words), name = f.words[cmd] ?? "";
+  if (/^([ef]?grep|rg)$/.test(name) && isPatternWord(f.words.slice(cmd + 1), f.word, name === "rg")) return true;
+  // The quoted text may itself be a command line: sh -c '... | grep ...'.
+  const inner = s.slice(f.from, at);
+  const text = f.q === '"' ? inner.replace(/\\(["\\$`])/g, "$1") : inner;
+  return inSearchPattern(text, text.length);
 }
 
 // ── Warn-tier scan of one file: shared by check, staged and added, so all three agree ─────────────
@@ -294,7 +367,7 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
       if ((!r.keep || r.keep(m[0])) && !seen.has(k)) { seen.add(k); out.push(mkHit(r.rule, "warn", file, line, rawLine, m[0])); }
     }
     for (const b of binds) for (const re of b.res) for (const m of ln.matchAll(re)) {
-      if (inSearchPattern(ln, m.index ?? 0)) continue;
+      if (quotedAfterGrep(ln, m.index ?? 0) && inSearchPattern(ln, m.index ?? 0)) continue;
       out.push({ ...mkHit("D1a-bound-flag-literal", "warn", file, line, rawLine, `${b.flag} ${m[2]} (bound to ${b.key})`), value: m[2] });
     }
   });
@@ -305,7 +378,8 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
 export type CheckResult = { hits: Hit[]; homes: string[]; files: number };
 export function check(repo: string, opts: { extraDirectives?: string; hosts?: string[] } = {}): CheckResult {
   const tracked = git(repo, ["ls-files", "-z"]).stdout.split("\0").filter(Boolean);
-  const realRepo = realpathSync(git(repo, ["rev-parse", "--show-toplevel"]).stdout.trim());
+  // Only git's terminating newline goes: a directory name may itself end in a space.
+  const realRepo = realpathSync(git(repo, ["rev-parse", "--show-toplevel"]).stdout.replace(/\n$/, ""));
   const scan = tracked.filter(scannable);
   // Symlinks (their target may be outside the repo), submodules and binary files are skipped on purpose.
   // Any other file that cannot be read stops the scan: an incomplete scan must not pass.
@@ -321,7 +395,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   const d = emptyDirectives();
   const texts = new Map<string, string>();
   for (const f of scan) { const t = read(f); if (t !== null) { texts.set(f, t); parseDirectives(f, t, d); } }
-  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readRegularFile(opts.extraDirectives, "extra directives"), d, `<extra>/${opts.extraDirectives}`);
+  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readRegularFile(opts.extraDirectives, "extra directives"), d, externalId(opts.extraDirectives));
   for (const f of scan) if (CONVENTION_HOME.test(f)) d.homes.add(f);
   for (const x of d.installedAs) d.homes.add(x.file);
   const isHome = (f: string) => d.homes.has(f);
@@ -393,7 +467,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   }
   // N: unitless duration key names (declared keys only)
   for (const [k, at] of declared) if (UNITLESS.test(k)) hits.push(mkHit("N-unitless-key", "advisory", at.slice(0, at.lastIndexOf(":")), Number(at.slice(at.lastIndexOf(":") + 1)), k, k));
-  return { hits, homes: [...d.homes], files: scan.length };
+  return { hits, homes: [...new Set([...d.homes].map((h) => h.replace("\0", "")))], files: scan.length };
 }
 
 // A FIFO or device named where a file is expected would block readFileSync forever; refuse it instead.
@@ -416,7 +490,7 @@ export function repoDirectives(repo: string, opts: { index?: boolean; extraDirec
     parseDirectives(f, text, d);
   }
   const extra = opts.extraDirectives ?? process.env.PLUMBLINE_EXTRA_DIRECTIVES;
-  if (extra) parseDirectives(basename(extra), readRegularFile(extra, "extra directives"), d, `<extra>/${extra}`);
+  if (extra) parseDirectives(basename(extra), readRegularFile(extra, "extra directives"), d, externalId(extra));
   return d;
 }
 
@@ -424,15 +498,16 @@ export function repoDirectives(repo: string, opts: { index?: boolean; extraDirec
 // `text` is the new content (a whole file, or the replacement text of an edit). The file's own
 // registry marker counts whether it is in `text` or already in the file (from `directives`).
 export function checkAdded(file: string, text: string, opts: { directives?: Directives; hosts?: string[]; registry?: boolean } = {}): Hit[] {
-  file = normalize(file).replace(/^(\.\/)+/, "");
+  const clean = (p: string) => normalize(p).replace(/^(\.\/)+/, "");
+  file = clean(file);
   if (!scannable(file)) return [];
   const base = opts.directives ?? emptyDirectives();
   const own = parseDirectives(file, text, emptyDirectives());          // a new file can declare itself
   const d: Directives = {
     homes: new Set([...base.homes, ...own.homes]),
-    registries: new Set([...base.registries, ...own.registries]),
+    registries: new Set([...base.registries, ...own.registries].map(clean)),
     binds: [...base.binds, ...own.binds],
-    installedAs: [...base.installedAs, ...own.installedAs],
+    installedAs: [...base.installedAs, ...own.installedAs].map((x) => ({ ...x, file: clean(x.file) })),
   };
   return warnHits(file, text, d, lineRules(opts.hosts ?? fleetHosts()), { registry: opts.registry });
 }
@@ -450,8 +525,8 @@ export function checkStaged(repo: string, opts: { extraDirectives?: string; host
     else { const f = tok[i++]; entries.push({ file: f, paths: [f] }); }
   }
   const wanted = entries.filter((e) => scannable(e.file));
+  const d = repoDirectives(repo, { index: true, extraDirectives: opts.extraDirectives }); // first: a bad directives file must fail
   if (!wanted.length) return [];
-  const d = repoDirectives(repo, { index: true, extraDirectives: opts.extraDirectives });
   const rules = lineRules(opts.hosts ?? fleetHosts());
   return wanted.flatMap(({ file, paths }) => {
     const hunks = git(repo, ["diff", "--cached", "-U0", "-M", "--inter-hunk-context=0", "--no-textconv", "--no-color", "--no-ext-diff", "--", ...paths.map((p) => `:(literal)${p}`)]).stdout;

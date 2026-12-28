@@ -745,3 +745,129 @@ describe("v0.1.9 closure", () => {
     }
   });
 });
+
+describe("review leftovers", () => {
+  test("a repo directory whose name ends in a space is scanned, not silently skipped", () => {
+    const parent = tmp("pl-space-");
+    const dir = join(parent, "example-repo ");
+    mkdirSync(dir);
+    mkdirSync(join(parent, "example-repo")); // the trimmed name exists too: every file would look outside it
+    g(dir, "init", "-q", "-b", "main");
+    write(dir, { "a.ts": 'const ip = "10.20.0.1";\n' });
+    g(dir, "add", "-A");
+    expect(lits(check(dir, { hosts: HOSTS }).hits)).toEqual(["10.20.0.1"]);
+  });
+  test("a regex literal holding // does not hide a host later on the line", () => {
+    for (const t of [
+      'const s = `${ /https?:\\/\\//.test(u) ? "10.20.0.1" : "" }`;',
+      'const ok = /https?:\\/\\//.test(u), h = "10.20.0.1";',
+      'return /^\\/\\//.test(u) || "10.20.0.1";',
+      'const f = (u) => /[//]"/.test(u) && "10.20.0.1";',
+      'const ok = !!/https?:\\/\\//.test(u) && "10.20.0.1";',
+    ]) expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["10.20.0.1"]]);
+  });
+  test("a slash that is division or a JSX closer still lets the comment be stripped", () => {
+    for (const t of [
+      "const n = total / 2; // was 10.20.0.1",
+      "const n = (a + b) / 2 / c; // was 10.20.0.1",
+      'const n = i++ / 2 + "a/b".length; // was 10.20.0.1',
+      "const n = x! / 2; // was 10.20.0.1",
+      "return <A b={c} /> // was 10.20.0.1",
+      "  /> // was 10.20.0.1",
+      "const e = <p>a</p>; // was 10.20.0.1",
+    ]) expect([t, added("src/a.tsx", t)]).toEqual([t, []]);
+  });
+  const level = () => parseDirectives("config.env", "# plumbline: bind LEVEL --level\n", emptyDirectives());
+  test("a flag passed beside grep, or inside $(...) in its argument, is still a literal", () => {
+    for (const t of [
+      'grep -q ready "$(agent --level WARN)"',
+      'grep -q ready "`agent --level WARN`"',
+      'agent --label "run grep first" --level WARN',
+      'agent --label "run grep first --level WARN"',
+      'grep -q ready "agent --level WARN"',
+    ]) expect([t, rules(added("ops/run.sh", t, level()))]).toEqual([t, ["D1a-bound-flag-literal"]]);
+  });
+  test("a grep or rg pattern argument is still a search, in every position it can take", () => {
+    for (const t of [
+      "grep -E 'a --level WARN' log",
+      'grep -m 1 -A 2 "a --level WARN" log',
+      'grep -e x -e "a --level WARN" log',
+      'grep --regexp="a --level WARN" log',
+      "rg -g '*.log' 'a --level WARN'",
+      'grep -q "$(date) --level WARN" log',
+      'x=$(grep -c "a --level WARN" log)',
+      `sh -c 'cd x && grep -q "a --level WARN" log'`,
+      'run("cd x && grep -q \'a --level WARN\' log")',
+      'sh -c "cd x && grep -q \\"a --level WARN\\" log"',
+      "grep -r --include '*.sh' 'a --level WARN' ops",
+    ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
+  });
+  test("a relative external directives file cannot collide with a tracked <extra>/ path", () => {
+    const ext = tmp("pl-r4-");
+    writeFileSync(join(ext, "a.ts"), "// plumbline: registry\n");
+    const dir = repo({ "<extra>/a.ts": 'const ip = "10.20.0.1";\n' });
+    const run = (cmd: string[]) => spawnSync(process.execPath, [CLI, ...cmd, "--extra-directives", "a.ts"], { cwd: ext, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent" } });
+    expect(run(["check", dir]).status).toBe(1);
+    expect(run(["staged", dir, "--block"]).status).toBe(1);
+  });
+  test("an external directives file is listed as a home by its basename", () => {
+    const ext = join(tmp("pl-r4home-"), "shared.sh");
+    writeFileSync(ext, "# plumbline: home\n");
+    const out = cli(["check", repo({ "a.ts": "const x = 1;\n" }), "--extra-directives", ext]).stdout;
+    expect(out).toContain("homes=shared.sh ");
+  });
+  test("a CIDR after a doubled slash in a URL path is not a host; the authority still is", () => {
+    for (const t of [
+      'const u = "https://example.com//10.20.0.0/24";',
+      'const u = "https://example.com:8080//10.20.0.0/24";',
+      'const u = "//example.com/x//10.20.0.0/24";',
+    ]) expect([t, added("src/a.ts", t)]).toEqual([t, []]);
+    for (const t of ['fetch("http://10.20.0.66/24")', 'fetch("//10.20.0.66/24")', 'fetch("https://u@10.20.0.66/24")', 'fetch("https://example.com/?next=http://10.20.0.66/24")'])
+      expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["10.20.0.66"]]);
+  });
+  test("added: ./ prefixes on registry and installed-as keys are ignored, like the file's own", () => {
+    const d = emptyDirectives();
+    d.registries.add("./fleet/known.ts");
+    d.installedAs.push({ path: "/etc/app/app.conf", file: "././host/app.conf" });
+    for (const file of ["fleet/known.ts", "./fleet/known.ts", "host/app.conf", "./host/app.conf"])
+      expect([file, added(file, 'BRIDGE="10.20.0.1"', d)]).toEqual([file, []]);
+  });
+  test("a slash after a postfix ! or before a quoted path is division, not a regex", () => {
+    for (const t of [
+      'const n = x! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = f()! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = a[0]!! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = "s"! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = `t`! / "a/ ".length; const h = "https://10.20.0.66";',
+      'return <p>Path: / "a/b" <a href="http://10.20.0.66">x</a></p>;',
+    ]) expect([t, lits(added("src/a.tsx", t))]).toEqual([t, ["10.20.0.66"]]);
+  });
+  test("a long slash-heavy line is scanned in linear time", () => {
+    const line = "x/".repeat(200_000); // 400 KB: seconds when each slash rereads the line
+    const start = performance.now();
+    expect(added("src/a.ts", line)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+  const flagged = (cmds: string[]) => {
+    for (const t of cmds) expect([t, rules(added("ops/run.sh", t, level()))]).toEqual([t, ["D1a-bound-flag-literal"]]);
+  };
+  test("a quoted grep impersonator hides nothing that 0.1.9 reported", () =>
+    flagged([`agent --label "grep" --script 'runner --level WARN'`, `sh -c 'grep -q "a --level WARN" log'`]));
+  test("grep counts only in command position, past wrappers and option values", () => {
+    flagged([`agent --tool rg --script 'runner --level WARN'`, `echo grep "x --level WARN"`]);
+    for (const t of [
+      "rg --ignore-file /dev/null 'x --level WARN'",
+      "rg -r y 'a --level WARN' log",
+      "cat f | xargs -n 1 grep 'a --level WARN'",
+      "if ! LC_ALL=C sudo -n grep -q 'a --level WARN' log; then",
+      "env -u X command git -C repo grep -n 'a --level WARN'",
+      "- run: grep -q 'a --level WARN' log",
+    ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
+  });
+  test("staged: an invalid --extra-directives stops the run even with nothing to scan", () => {
+    const dir = repo({ "README.md": "x\n" });
+    const ext = tmp("pl-extradir-");
+    expect(cli(["staged", dir, "--extra-directives", ext]).status).toBe(2);
+    expect(() => checkStaged(dir, { hosts: HOSTS, extraDirectives: ext })).toThrow(/not a regular file/);
+  });
+});
