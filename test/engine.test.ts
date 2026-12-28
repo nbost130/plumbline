@@ -745,3 +745,16 @@ describe("v0.1.9 closure", () => {
     }
   });
 });
+
+describe("review leftovers", () => {
+  test("a repo directory whose name ends in a space is scanned, not silently skipped", () => {
+    const parent = tmp("pl-space-");
+    const dir = join(parent, "example-repo ");
+    mkdirSync(dir);
+    mkdirSync(join(parent, "example-repo")); // the trimmed name exists too: every file would look outside it
+    g(dir, "init", "-q", "-b", "main");
+    write(dir, { "a.ts": 'const ip = "10.20.0.1";\n' });
+    g(dir, "add", "-A");
+    expect(lits(check(dir, { hosts: HOSTS }).hits)).toEqual(["10.20.0.1"]);
+  });
+});

@@ -305,7 +305,8 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
 export type CheckResult = { hits: Hit[]; homes: string[]; files: number };
 export function check(repo: string, opts: { extraDirectives?: string; hosts?: string[] } = {}): CheckResult {
   const tracked = git(repo, ["ls-files", "-z"]).stdout.split("\0").filter(Boolean);
-  const realRepo = realpathSync(git(repo, ["rev-parse", "--show-toplevel"]).stdout.trim());
+  // Only git's terminating newline goes: a directory name may itself end in a space.
+  const realRepo = realpathSync(git(repo, ["rev-parse", "--show-toplevel"]).stdout.replace(/\n$/, ""));
   const scan = tracked.filter(scannable);
   // Symlinks (their target may be outside the repo), submodules and binary files are skipped on purpose.
   // Any other file that cannot be read stops the scan: an incomplete scan must not pass.
