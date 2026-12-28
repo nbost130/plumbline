@@ -776,4 +776,27 @@ describe("review leftovers", () => {
       "const e = <p>a</p>; // was 10.20.0.1",
     ]) expect([t, added("src/a.tsx", t)]).toEqual([t, []]);
   });
+  const level = () => parseDirectives("config.env", "# plumbline: bind LEVEL --level\n", emptyDirectives());
+  test("a flag passed beside grep, or inside $(...) in its argument, is still a literal", () => {
+    for (const t of [
+      'grep -q ready "$(agent --level WARN)"',
+      'grep -q ready "`agent --level WARN`"',
+      'agent --label "run grep first" --level WARN',
+      'agent --label "run grep first --level WARN"',
+      'grep -q ready "agent --level WARN"',
+    ]) expect([t, rules(added("ops/run.sh", t, level()))]).toEqual([t, ["D1a-bound-flag-literal"]]);
+  });
+  test("a grep or rg pattern argument is still a search, in every position it can take", () => {
+    for (const t of [
+      "grep -E 'a --level WARN' log",
+      'grep -m 1 -A 2 "a --level WARN" log',
+      'grep -e x -e "a --level WARN" log',
+      'grep --regexp="a --level WARN" log',
+      "rg -g '*.log' 'a --level WARN'",
+      'grep -q "$(date) --level WARN" log',
+      'x=$(grep -c "a --level WARN" log)',
+      `sh -c 'grep -q "a --level WARN" log'`,
+      'run("cd x && grep -q \'a --level WARN\' log")',
+    ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
+  });
 });

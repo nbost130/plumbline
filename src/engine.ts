@@ -274,16 +274,49 @@ function git(repo: string, args: string[], ok: number[] = [0], timeoutMs?: numbe
 export const scannable = (f: string) => (CODE.test(f) || ENV_FORMAT.test(f) || CONVENTION_HOME.test(f)) && !TEST.test(f) && !GEN.test(f) && !DOCS.test(f);
 const isEnvFormat = (f: string, d: Directives) => ENV_FORMAT.test(f) || basename(f) === "config.env" || d.installedAs.some((x) => x.file === f);
 
-// True when position `at` sits inside a quoted argument of a grep or rg command on this line: there the
-// flag text is a pattern being searched for, not a flag being passed.
-function inSearchPattern(ln: string, at: number): boolean {
-  const cmd = /(?:^|[\s;|&(])(?:e|f)?grep\b|(?:^|[\s;|&(])rg\b/g;
-  let m: RegExpExecArray | null, start = -1;
-  while ((m = cmd.exec(ln)) && m.index < at) start = m.index;
-  if (start < 0 || /[;|&]/.test(ln.slice(start + 1, at).replace(/'[^']*'|"[^"]*"/g, ""))) return false;
-  let q: string | null = null;
-  for (let i = start; i < at; i++) { const c = ln[i]; if (q) { if (c === q) q = null; } else if (c === "'" || c === '"') q = c; }
-  return q !== null;
+// Whether the word being read after `args` (a grep or rg command's words so far) is a search pattern:
+// the value of -e/--regexp, or else the first operand.
+function isPatternWord(args: string[], word: string): boolean {
+  let explicit = false, operands = 0, options = true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!options || !/^-./.test(a)) operands++;
+    else if (a === "--") options = false;
+    else if (/^(-[^-]*e|--regexp)$/.test(a)) { if (i === args.length - 1) return true; explicit = true; i++; }
+    else if (/^--regexp=/.test(a)) explicit = true;
+    else if (/^(-[^-]*f|--file)$/.test(a)) { explicit = true; i++; }
+    else if (/^(-[^-]*[mABCdDgtTMj]|--(max-count|glob|type|type-not|context|after-context|before-context))$/.test(a)) i++;
+  }
+  return /^(-[^-]*e|--regexp=)/.test(word) || (!explicit && operands === 0);
+}
+
+// True when position `at` sits inside a quoted grep or rg pattern: there the flag text is being searched
+// for, not passed. Reads the line as a shell would, so `$(...)` and backticks are commands of their own.
+function inSearchPattern(s: string, at: number): boolean {
+  type Frame = { words: string[]; word: string; q: string; from: number; tick: boolean };
+  let f: Frame = { words: [], word: "", q: "", from: 0, tick: false };
+  const outer: Frame[] = [];
+  const endWord = () => { if (f.word) f.words.push(f.word); f.word = ""; };
+  for (let i = 0; i < at; i++) {
+    const c = s[i];
+    if (c === "\\" && f.q !== "'") f.word += s[++i] ?? "";
+    else if (f.q === "'") { if (c === f.q) f.q = ""; else f.word += c; }
+    else if (outer.length && !f.q && c === (f.tick ? "`" : ")")) f = outer.pop()!;
+    else if ((c === "$" && s[i + 1] === "(") || c === "`" || (c === "(" && !f.q)) {
+      outer.push(f);
+      f = { words: [], word: "", q: "", from: 0, tick: c === "`" };
+      if (c === "$") i++;
+    } else if (f.q) { if (c === f.q) f.q = ""; else f.word += c; }
+    else if (c === '"' || c === "'") { f.q = c; f.from = i + 1; }
+    else if (/[;|&)]/.test(c)) { f.words = []; f.word = ""; }
+    else if (/\s/.test(c)) endWord();
+    else f.word += c;
+  }
+  if (!f.q) return false;
+  const cmd = f.words.findIndex((w) => /^([ef]?grep|rg)$/.test(w));
+  if (cmd >= 0 && isPatternWord(f.words.slice(cmd + 1), f.word)) return true;
+  // The quoted text may itself be a command line: sh -c '... | grep ...'.
+  return inSearchPattern(s.slice(f.from), at - f.from);
 }
 
 // ── Warn-tier scan of one file: shared by check, staged and added, so all three agree ─────────────
