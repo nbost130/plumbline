@@ -525,8 +525,8 @@ export function checkStaged(repo: string, opts: { extraDirectives?: string; host
     else { const f = tok[i++]; entries.push({ file: f, paths: [f] }); }
   }
   const wanted = entries.filter((e) => scannable(e.file));
+  const d = repoDirectives(repo, { index: true, extraDirectives: opts.extraDirectives }); // first: a bad directives file must fail
   if (!wanted.length) return [];
-  const d = repoDirectives(repo, { index: true, extraDirectives: opts.extraDirectives });
   const rules = lineRules(opts.hosts ?? fleetHosts());
   return wanted.flatMap(({ file, paths }) => {
     const hunks = git(repo, ["diff", "--cached", "-U0", "-M", "--inter-hunk-context=0", "--no-textconv", "--no-color", "--no-ext-diff", "--", ...paths.map((p) => `:(literal)${p}`)]).stdout;

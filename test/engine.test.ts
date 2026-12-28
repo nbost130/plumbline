@@ -865,4 +865,10 @@ describe("review leftovers", () => {
       "- run: grep -q 'a --level WARN' log",
     ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
   });
+  test("staged: an invalid --extra-directives stops the run even with nothing to scan", () => {
+    const dir = repo({ "README.md": "x\n" });
+    const ext = tmp("pl-extradir-");
+    expect(cli(["staged", dir, "--extra-directives", ext]).status).toBe(2);
+    expect(() => checkStaged(dir, { hosts: HOSTS, extraDirectives: ext })).toThrow(/not a regular file/);
+  });
 });
