@@ -961,4 +961,26 @@ describe("D3 repeated endpoints", () => {
     expect(d3(dir)).toEqual([]);
     expect(performance.now() - start).toBeLessThan(3000);
   }, 30_000);
+  test("D3 does not count a home named with a ./ path", () => {
+    const u = 'u: "db.example:5432"\n';
+    expect(d3(repo({ "loader.ts": "// plumbline: home ./settings.yaml\n", "settings.yaml": u, "a.yml": u, "b.yml": u }))).toEqual([]);
+  });
+  test("D3 takes no reference to a tracked file as a target", () => {
+    const text = 'log("src/worker.ex:308", "db.example:5432");\n';
+    expect([...new Set(lits(d3(repo({ "src/worker.ex": "x\n", "src/a.ts": text, "src/b.ts": text, "src/c.ts": text }))))]).toEqual(["db.example:5432"]);
+  });
+  test("D3 reads only the authority of a URL that starts with //", () => {
+    expect(found('v("//cdn.example:443/x", "//web.example/payload/artifact.example:4400");\n')).toEqual(["cdn.example:443"]);
+  });
+});
+
+test("a postfix ! set off by whitespace still divides", () => {
+  for (const value of ["x !", "f() !", "a[0]\t!!", '"s" !', "é !", "x ! !", "x".padEnd(40) + "!"]) {
+    const line = `const n = ${value} / "a/ ".length; const h = "https://10.20.0.66";`;
+    expect([value, lits(added("src/a.ts", line))]).toEqual([value, ["10.20.0.66"]]);
+  }
+});
+
+test("a prefix ! after a keyword still opens a regex", () => {
+  expect(lits(added("src/a.ts", 'return ! /\\//.test(u) && "10.20.0.67";'))).toEqual(["10.20.0.67"]);
 });

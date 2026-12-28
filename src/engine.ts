@@ -118,9 +118,9 @@ export const GENERIC_IPS = new Set(["10.0.0.1", "172.16.0.1", "192.168.1.1", "19
 
 // ── Comment stripping (strings are kept: host literals live in strings) ──────────────────────────
 // A `/` opens a regex literal only where an operand is expected; elsewhere it divides or closes a JSX
-// tag, and after TypeScript's postfix `!`. The closing `/` may not be followed by `/`, `*`, a quote or a
+// tag, and after TypeScript's postfix `!`, spaced or not: a `!` is a prefix only if no value precedes it. The closing `/` may not be followed by `/`, `*`, a quote or a
 // non-flag letter, so a division misread never eats into a comment or a string.
-const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|(?<![\w$)\]!}"'`])!+|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
+const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|!(?<![\w$\u0080-\uffff)\]!}"'`]\s*!)(?:\s*!)*|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do)\s+!(?:\s*!)*|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
 const REGEX_LITERAL = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/(?![*/])(?=([dgimsuvy]*))\1(?![\w$"'`])/;
 export function stripComments(file: string, text: string): string[] {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
@@ -151,7 +151,7 @@ export function stripComments(file: string, text: string): string[] {
         if (c === "/" && n === "/") break;
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
         if (c === "/") {
-          const before = raw.slice(Math.max(0, end - 12), end); // never reread `line`: that is quadratic
+          const before = raw.slice(Math.max(0, end - 64), end); // never reread `line`: that is quadratic
           const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i, i + 2000)) : null;
           if (m) { line += m[0]; i += m[0].length - 1; end = i + 1; continue; }
         }
@@ -240,7 +240,7 @@ export function parseDirectives(file: string, text: string, d: Directives, as: s
     if (m[1] === "--" ? !dashComments : (code[i] ?? "").trim() !== "") return;
     const body = m[1] === "/*" || m[1] === "*" ? m[3].replace(/\*\/\s*$/, "") : m[3];
     const args = body.trim().split(/\s+/).filter(Boolean);
-    if (m[2] === "home" && args.length <= 1 && (!args[0] || PATH_ARG.test(args[0]))) d.homes.add(args[0] ?? as);
+    if (m[2] === "home" && args.length <= 1 && (!args[0] || PATH_ARG.test(args[0]))) d.homes.add(args[0] ? normalize(args[0]) : as);
     else if (m[2] === "registry" && args.length === 0) d.registries.add(as);
     else if (m[2] === "bind" && args.length === 2 && /^[A-Z][A-Z0-9_]*$/.test(args[0]) && FLAG_ARG.test(args[1])) d.binds.push({ key: args[0], flag: args[1], at: as });
     else if (m[2] === "installed-as" && args.length === 1 && args[0].startsWith("/") && PATH_ARG.test(args[0])) d.installedAs.push({ path: args[0], file: as });
@@ -383,7 +383,7 @@ const D3_HOST_KEY = new RegExp(String.raw`\bhost(?:name)?\s*[:=]\s*["'\`](${D3_H
 const D3_PORT_KEY = /\bport\s*[:=]\s*(?:Number\(\s*)?["'`]?(\d{2,5})\b/i;
 const D3_FILE_EXT = /\.(mdx?|txt|[mc]?[tj]s|[tj]sx|jsonc?|py|sh|bash|zsh|ya?ml|toml|sql|rs|go|rb|c|h|cc|hh|cpp|hpp|cxx|java|kts?|swift|cs|php|scala|lua|dart|vue|svelte|scss|xml|ini|cfg|properties|gradle|tf|proto|lock|log|html|css|service|timer|socket|path|conf|nft|env)$/i;
 // The inline form does not read `image:` tags, or anything after the authority of a URL.
-const d3Inline = (ln: string) => ln.replace(/(\bimage["']?\s*:\s*)["']?[^\s"',}]+/gi, "$1").replace(/(:\/\/[^\s"'`\/?#]*)[\/?#][^\s"'`]*/g, "$1");
+const d3Inline = (ln: string) => ln.replace(/(\bimage["']?\s*:\s*)["']?[^\s"',}]+/gi, "$1").replace(/((?<![\w.%~\]\/-])\/\/[^\s"'`\/?#]*)[\/?#][^\s"'`]*/g, "$1");
 // The host key's own object or mapping, four lines at most: from the bracket that opens it on this line to
 // the one that closes it, a blank line, a dedent or another host key.
 function d3Own(lines: string[], raw: string[], i: number, at: number): string {
@@ -506,7 +506,8 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
     });
   }
   for (const [, defs] of defaults) if (new Set(defs.map((x) => x.file)).size > 1) for (const h of defs) hits.push(h);
-  for (const [target, sites] of targets) if (new Set(sites.map((x) => x.file)).size >= 3) for (const s of sites) hits.push(mkHit("D3-repeated-endpoint", "advisory", s.file, s.line, s.raw, target));
+  const names = new Set(tracked.map((p) => basename(p).toLowerCase())); // `worker.ex:308` names a file, not a host
+  for (const [target, sites] of targets) if (!names.has(target.slice(0, target.lastIndexOf(":"))) && new Set(sites.map((x) => x.file)).size >= 3) for (const s of sites) hits.push(mkHit("D3-repeated-endpoint", "advisory", s.file, s.line, s.raw, target));
   // K: dead and undeclared keys (only meaningful where the repo declares keys at all)
   if (declared.size) {
     for (const [k, at] of declared) {
