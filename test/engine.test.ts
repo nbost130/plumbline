@@ -795,9 +795,9 @@ describe("review leftovers", () => {
       "rg -g '*.log' 'a --level WARN'",
       'grep -q "$(date) --level WARN" log',
       'x=$(grep -c "a --level WARN" log)',
-      `sh -c 'grep -q "a --level WARN" log'`,
+      `sh -c 'cd x && grep -q "a --level WARN" log'`,
       'run("cd x && grep -q \'a --level WARN\' log")',
-      'sh -c "grep -q \\"a --level WARN\\" log"',
+      'sh -c "cd x && grep -q \\"a --level WARN\\" log"',
       "grep -r --include '*.sh' 'a --level WARN' ops",
     ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
   });
@@ -848,5 +848,21 @@ describe("review leftovers", () => {
     const start = performance.now();
     expect(added("src/a.ts", line)).toEqual([]);
     expect(performance.now() - start).toBeLessThan(1000);
+  });
+  test("grep counts only in command position, and no grep v0.1.9 reported is skipped", () => {
+    for (const t of [
+      `agent --label "grep" --script 'runner --level WARN'`,
+      `agent --tool rg --script 'runner --level WARN'`,
+      `echo grep "x --level WARN"`,
+      `sh -c 'grep -q "a --level WARN" log'`,
+    ]) expect([t, rules(added("ops/run.sh", t, level()))]).toEqual([t, ["D1a-bound-flag-literal"]]);
+    for (const t of [
+      "rg --ignore-file /dev/null 'x --level WARN'",
+      "rg -r y 'a --level WARN' log",
+      "cat f | xargs -n 1 grep 'a --level WARN'",
+      "if ! LC_ALL=C sudo -n grep -q 'a --level WARN' log; then",
+      "env -u X command git -C repo grep -n 'a --level WARN'",
+      "- run: grep -q 'a --level WARN' log",
+    ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
   });
 });

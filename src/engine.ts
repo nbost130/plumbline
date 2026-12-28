@@ -280,9 +280,32 @@ function git(repo: string, args: string[], ok: number[] = [0], timeoutMs?: numbe
 export const scannable = (f: string) => (CODE.test(f) || ENV_FORMAT.test(f) || CONVENTION_HOME.test(f)) && !TEST.test(f) && !GEN.test(f) && !DOCS.test(f);
 const isEnvFormat = (f: string, d: Directives) => ENV_FORMAT.test(f) || basename(f) === "config.env" || d.installedAs.some((x) => x.file === f);
 
+// v0.1.9's reading, kept as a second condition: a flag it reported is never skipped now.
+function quotedAfterGrep(ln: string, at: number): boolean {
+  const cmd = /(?:^|[\s;|&(])(?:e|f)?grep\b|(?:^|[\s;|&(])rg\b/g;
+  let m: RegExpExecArray | null, start = -1;
+  while ((m = cmd.exec(ln)) && m.index < at) start = m.index;
+  if (start < 0 || /[;|&]/.test(ln.slice(start + 1, at).replace(/'[^']*'|"[^"]*"/g, ""))) return false;
+  let q: string | null = null;
+  for (let i = start; i < at; i++) { const c = ln[i]; if (q) { if (c === q) q = null; } else if (c === "'" || c === '"') q = c; }
+  return q !== null;
+}
+
+// The index of the command word: past shell keywords, a YAML key, VAR=value and wrappers with their options.
+function commandWord(words: string[]): number {
+  let i = 0, wrapped = false;
+  for (; i < words.length; i++) {
+    const w = words[i];
+    if (/^(xargs|sudo|env|command|exec|git)$/.test(w)) wrapped = true;
+    else if (wrapped && /^-[nILPduC]$/.test(w) && !/^([ef]?grep|rg)$/.test(words[i + 1] ?? "")) i++;
+    else if (!(/^(if|then|elif|else|while|until|do|time|!|\{|-|RUN|[\w-]+:|[A-Za-z_]\w*\+?=.*)$/.test(w) || (wrapped && w.startsWith("-")))) break;
+  }
+  return i;
+}
+
 // Whether the word being read after `args` (a grep or rg command's words so far) is a search pattern:
 // the value of -e/--regexp, or else the first operand.
-function isPatternWord(args: string[], word: string): boolean {
+function isPatternWord(args: string[], word: string, rg: boolean): boolean {
   let explicit = false, operands = 0, options = true;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -291,7 +314,7 @@ function isPatternWord(args: string[], word: string): boolean {
     else if (/^(-[^-]*e|--regexp)$/.test(a)) { if (i === args.length - 1) return true; explicit = true; i++; }
     else if (/^--regexp=/.test(a)) explicit = true;
     else if (/^(-[^-]*f|--file)$/.test(a)) { explicit = true; i++; }
-    else if (/^(-[^-]*[mABCdDgtTMj]|--(max-count|glob|iglob|type|type-not|context|after-context|before-context|include|exclude|exclude-dir))$/.test(a)) i++;
+    else if (/^(-[^-]*[mABCdDgtTMj]|--(max-count|glob|iglob|type|type-not|context|after-context|before-context|include|exclude|exclude-dir|exclude-from|ignore-file|label|max-depth|max-columns|max-filesize|replace|encoding|sort|sortr|threads|type-add|pre|pre-glob))$/.test(a) || (rg && /^-[^-]*[rE]$/.test(a))) i++;
   }
   return /^(-[^-]*e|--regexp=)/.test(word) || (!explicit && operands === 0);
 }
@@ -300,7 +323,6 @@ function isPatternWord(args: string[], word: string): boolean {
 // for, not passed. Reads the line as a shell would, so `$(...)` and backticks are commands of their own.
 function inSearchPattern(s: string, at: number): boolean {
   type Frame = { words: string[]; word: string; q: string; from: number; tick: boolean };
-  if (!/grep|rg/.test(s)) return false; // nothing to search for: skip the walk
   let f: Frame = { words: [], word: "", q: "", from: 0, tick: false };
   const outer: Frame[] = [];
   const endWord = () => { if (f.word) f.words.push(f.word); f.word = ""; };
@@ -320,8 +342,8 @@ function inSearchPattern(s: string, at: number): boolean {
     else f.word += c;
   }
   if (!f.q) return false;
-  const cmd = f.words.findIndex((w) => /^([ef]?grep|rg)$/.test(w));
-  if (cmd >= 0 && isPatternWord(f.words.slice(cmd + 1), f.word)) return true;
+  const cmd = commandWord(f.words), name = f.words[cmd] ?? "";
+  if (/^([ef]?grep|rg)$/.test(name) && isPatternWord(f.words.slice(cmd + 1), f.word, name === "rg")) return true;
   // The quoted text may itself be a command line: sh -c '... | grep ...'.
   const inner = s.slice(f.from, at);
   const text = f.q === '"' ? inner.replace(/\\(["\\$`])/g, "$1") : inner;
@@ -345,7 +367,7 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
       if ((!r.keep || r.keep(m[0])) && !seen.has(k)) { seen.add(k); out.push(mkHit(r.rule, "warn", file, line, rawLine, m[0])); }
     }
     for (const b of binds) for (const re of b.res) for (const m of ln.matchAll(re)) {
-      if (inSearchPattern(ln, m.index ?? 0)) continue;
+      if (quotedAfterGrep(ln, m.index ?? 0) && inSearchPattern(ln, m.index ?? 0)) continue;
       out.push({ ...mkHit("D1a-bound-flag-literal", "warn", file, line, rawLine, `${b.flag} ${m[2]} (bound to ${b.key})`), value: m[2] });
     }
   });
