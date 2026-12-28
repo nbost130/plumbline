@@ -1,6 +1,6 @@
 {
   "name": "plumline",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Finds configuration values typed into code instead of living in the repo's one config home.",
   "license": "MIT",
   "type": "module",

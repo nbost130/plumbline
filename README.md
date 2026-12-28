@@ -75,13 +75,13 @@ linter, for example Biome `noProcessEnv`).
 
 ```sh
 # CI: fail on new warn-tier hits
-bunx plumline@0.1.9 check .
+bunx plumline@0.1.10 check .
 # accept today's debt once
-bunx plumline@0.1.9 check . --write-baseline plumbline.baseline.json
+bunx plumline@0.1.10 check . --write-baseline plumbline.baseline.json
 # pre-commit: added lines only; warns, or fails with --block
-bunx plumline@0.1.9 staged . [--block]
+bunx plumline@0.1.10 staged . [--block]
 # write-time guard: JSON hits for the added text of one file
-echo "$text" | bunx plumline@0.1.9 added . src/file.ts
+echo "$text" | bunx plumline@0.1.10 added . src/file.ts
 ```
 
 As a library: `import { check, checkAdded, checkStaged } from "plumline"`. To get the same host list
