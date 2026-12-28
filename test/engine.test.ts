@@ -843,4 +843,10 @@ describe("review leftovers", () => {
     const negated = 'const ok = !!/https?:\\/\\//.test(u) && "10.20.0.66";';
     expect(lits(added("src/a.ts", negated))).toEqual(["10.20.0.66"]);
   });
+  test("a long slash-heavy line is scanned in linear time", () => {
+    const line = "x/".repeat(200_000); // 400 KB: seconds when each slash rereads the line
+    const start = performance.now();
+    expect(added("src/a.ts", line)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
 });

@@ -132,6 +132,7 @@ export function stripComments(file: string, text: string): string[] {
   for (const raw of text.split("\n")) {
     let line = "";
     let q: string | null = null;           // an open '...' or "..." string; these never span lines
+    let end = 0;                           // just past the last code token in `raw`: the regex lookbehind
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i], n = raw[i + 1];
       const top = stack[stack.length - 1];
@@ -140,19 +141,19 @@ export function stripComments(file: string, text: string): string[] {
       if (jsLike && top === "tpl") {
         line += c;
         if (c === "\\") { line += n ?? ""; i++; }
-        else if (c === "`") stack.pop();
-        else if (c === "$" && n === "{") { line += n; i++; stack.push(0); }
+        else if (c === "`") { stack.pop(); end = i + 1; }
+        else if (c === "$" && n === "{") { line += n; i++; stack.push(0); end = i + 1; }
         continue;
       }
-      if (c === '"' || c === "'") { q = c; line += c; continue; }
+      if (c === '"' || c === "'") { q = c; line += c; end = i + 1; continue; }
       if (jsLike) {
-        if (c === "`") { stack.push("tpl"); line += c; continue; }
+        if (c === "`") { stack.push("tpl"); line += c; end = i + 1; continue; }
         if (c === "/" && n === "/") break;
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
         if (c === "/") {
-          const before = line.trimEnd().slice(-12);
+          const before = raw.slice(Math.max(0, end - 12), end); // never reread `line`: that is quadratic
           const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i, i + 2000)) : null;
-          if (m) { line += m[0]; i += m[0].length - 1; continue; }
+          if (m) { line += m[0]; i += m[0].length - 1; end = i + 1; continue; }
         }
         if (typeof top === "number") {
           if (c === "{") stack[stack.length - 1] = top + 1;
@@ -161,6 +162,7 @@ export function stripComments(file: string, text: string): string[] {
       } else if (c === "`") { q = c; line += c; continue; }
       else if (c === "#" && (i === 0 || /\s/.test(raw[i - 1]))) break;
       line += c;
+      if (c !== " " && c !== "\t") end = i + 1;
     }
     out.push(line);
   }
