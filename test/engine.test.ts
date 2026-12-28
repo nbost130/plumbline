@@ -797,6 +797,8 @@ describe("review leftovers", () => {
       'x=$(grep -c "a --level WARN" log)',
       `sh -c 'grep -q "a --level WARN" log'`,
       'run("cd x && grep -q \'a --level WARN\' log")',
+      'sh -c "grep -q \\"a --level WARN\\" log"',
+      "grep -r --include '*.sh' 'a --level WARN' ops",
     ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
   });
   test("a relative external directives file cannot collide with a tracked <extra>/ path", () => {

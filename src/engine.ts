@@ -288,7 +288,7 @@ function isPatternWord(args: string[], word: string): boolean {
     else if (/^(-[^-]*e|--regexp)$/.test(a)) { if (i === args.length - 1) return true; explicit = true; i++; }
     else if (/^--regexp=/.test(a)) explicit = true;
     else if (/^(-[^-]*f|--file)$/.test(a)) { explicit = true; i++; }
-    else if (/^(-[^-]*[mABCdDgtTMj]|--(max-count|glob|type|type-not|context|after-context|before-context))$/.test(a)) i++;
+    else if (/^(-[^-]*[mABCdDgtTMj]|--(max-count|glob|iglob|type|type-not|context|after-context|before-context|include|exclude|exclude-dir))$/.test(a)) i++;
   }
   return /^(-[^-]*e|--regexp=)/.test(word) || (!explicit && operands === 0);
 }
@@ -319,7 +319,9 @@ function inSearchPattern(s: string, at: number): boolean {
   const cmd = f.words.findIndex((w) => /^([ef]?grep|rg)$/.test(w));
   if (cmd >= 0 && isPatternWord(f.words.slice(cmd + 1), f.word)) return true;
   // The quoted text may itself be a command line: sh -c '... | grep ...'.
-  return inSearchPattern(s.slice(f.from), at - f.from);
+  const inner = s.slice(f.from, at);
+  const text = f.q === '"' ? inner.replace(/\\(["\\$`])/g, "$1") : inner;
+  return inSearchPattern(text, text.length);
 }
 
 // ── Warn-tier scan of one file: shared by check, staged and added, so all three agree ─────────────
