@@ -470,15 +470,16 @@ export function repoDirectives(repo: string, opts: { index?: boolean; extraDirec
 // `text` is the new content (a whole file, or the replacement text of an edit). The file's own
 // registry marker counts whether it is in `text` or already in the file (from `directives`).
 export function checkAdded(file: string, text: string, opts: { directives?: Directives; hosts?: string[]; registry?: boolean } = {}): Hit[] {
-  file = normalize(file).replace(/^(\.\/)+/, "");
+  const clean = (p: string) => normalize(p).replace(/^(\.\/)+/, "");
+  file = clean(file);
   if (!scannable(file)) return [];
   const base = opts.directives ?? emptyDirectives();
   const own = parseDirectives(file, text, emptyDirectives());          // a new file can declare itself
   const d: Directives = {
     homes: new Set([...base.homes, ...own.homes]),
-    registries: new Set([...base.registries, ...own.registries]),
+    registries: new Set([...base.registries, ...own.registries].map(clean)),
     binds: [...base.binds, ...own.binds],
-    installedAs: [...base.installedAs, ...own.installedAs],
+    installedAs: [...base.installedAs, ...own.installedAs].map((x) => ({ ...x, file: clean(x.file) })),
   };
   return warnHits(file, text, d, lineRules(opts.hosts ?? fleetHosts()), { registry: opts.registry });
 }

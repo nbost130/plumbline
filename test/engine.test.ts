@@ -822,4 +822,11 @@ describe("review leftovers", () => {
     for (const t of ['fetch("http://10.20.0.66/24")', 'fetch("//10.20.0.66/24")', 'fetch("https://u@10.20.0.66/24")', 'fetch("https://example.com/?next=http://10.20.0.66/24")'])
       expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["10.20.0.66"]]);
   });
+  test("added: ./ prefixes on registry and installed-as keys are ignored, like the file's own", () => {
+    const d = emptyDirectives();
+    d.registries.add("./fleet/known.ts");
+    d.installedAs.push({ path: "/etc/app/app.conf", file: "././host/app.conf" });
+    for (const file of ["fleet/known.ts", "./fleet/known.ts", "host/app.conf", "./host/app.conf"])
+      expect([file, added(file, 'BRIDGE="10.20.0.1"', d)]).toEqual([file, []]);
+  });
 });
