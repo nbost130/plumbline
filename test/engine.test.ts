@@ -871,3 +871,116 @@ describe("review leftovers", () => {
     expect(() => checkStaged(dir, { hosts: HOSTS, extraDirectives: ext })).toThrow(/not a regular file/);
   });
 });
+
+describe("D3 repeated endpoints", () => {
+  const d3 = (dir: string) => check(dir, { hosts: HOSTS }).hits.filter((h) => h.rule === "D3-repeated-endpoint");
+  const at = (dir: string) => d3(dir).map((h) => `${h.file}:${h.line} ${h.literal}`).sort();
+  const url = 'export const u = "postgres://app:pw@db.example:5432/x";\n';
+  const three = { "src/a.ts": url, "src/b.ts": url, "src/c.ts": url };
+  test("D3 flags one target in 3 files, inline and host/port pair forms together", () => {
+    const dir = repo({
+      "src/a.ts": url,
+      "src/b.ts": 'connect({\n  host: "DB.example",\n  port: 5432,\n});\n',
+      "ops/c.sh": "curl db.example:5432\n",
+    });
+    expect(at(dir)).toEqual(["ops/c.sh:1 db.example:5432", "src/a.ts:1 db.example:5432", "src/b.ts:2 db.example:5432"]);
+    expect(d3(dir).map((h) => h.tier)).toEqual(["advisory", "advisory", "advisory"]);
+  });
+  test("D3 counts distinct files: 2 files pass however often, a third flags", () => {
+    const dir = repo({ "src/a.ts": url.repeat(3), "src/b.ts": url });
+    expect(d3(dir)).toEqual([]);
+    write(dir, { "src/c.ts": url });
+    g(dir, "add", "src/c.ts");
+    expect(d3(dir)).toHaveLength(5);
+  });
+  test("D3 never takes a file:line reference or a numeric password as a target", () => {
+    const text = 'log("see engine.ts:308, run.sh:12 and app.service:40");\nconst s = { host: "main.py", port: 80 };\nconst d = "amqp://app.user:12345@db.example:5432";\n';
+    const dir = repo({ "src/a.ts": text, "src/b.ts": text, "src/c.ts": text });
+    expect([...new Set(lits(d3(dir)))]).toEqual(["db.example:5432"]);
+  });
+  test("D3 does not count test files, config homes, registries or env-format files", () => {
+    const dir = repo({
+      "src/a.ts": url, "src/b.ts": url,
+      "src/a.test.ts": url, "test/c.ts": url, "fixtures/d.ts": url,
+      "src/config.ts": url, "config.env": "DB=db.example:5432\n", "src/known.ts": "// plumbline: registry\n" + url,
+    });
+    expect(d3(dir)).toEqual([]);
+    write(dir, { "src/c.ts": url });
+    g(dir, "add", "src/c.ts");
+    expect(d3(dir).map((h) => h.file).sort()).toEqual(["src/a.ts", "src/b.ts", "src/c.ts"]);
+  });
+  test("D3 is advisory: it never fails check, staged or added, and it can be baselined", () => {
+    const dir = repo(three);
+    const report = cli(["check", dir]);
+    expect(report.status).toBe(0);
+    expect(report.stdout).toContain("advisory D3-repeated-endpoint: 3");
+    expect(cli(["staged", dir, "--block"]).status).toBe(0);
+    expect(cli(["added", dir, "src/d.ts"], url).stdout.trim()).toBe("[]");
+    const base = join(tmp("plumbline-d3-"), "b.json");
+    expect(cli(["check", dir, "--write-baseline", base]).status).toBe(0);
+    const after = cli(["check", dir, "--baseline", base]);
+    expect(after.status).toBe(0);
+    expect(after.stdout).not.toContain("D3-repeated-endpoint");
+  });
+  test("D3 known false class: a target only mentioned in prose strings still flags", () => {
+    const prose = 'const help = "the server used to listen on db.example:5432";\n';
+    expect(d3(repo({ "src/a.ts": prose, "src/b.ts": prose, "src/c.ts": prose }))).toHaveLength(3);
+  });
+  const found = (text: string) => [...new Set(lits(d3(repo({ "src/a.ts": text, "src/b.ts": text, "src/c.ts": text }))))].sort();
+  test("D3 a very large group never changes the exit code", () => {
+    const text = 'const u = "db.example:5432", h = process.env.DB_HOST ?? "x", ip = "10.20.0.1";\n'.repeat(25_000);
+    const dir = repo({ "src/a.ts": text, "src/b.ts": text, "src/c.ts": text });
+    // A small JSC stack makes a 20k-argument spread overflow, so the fixture can stay small.
+    const r = spawnSync(process.execPath, [CLI, "check", dir], { encoding: "utf8", maxBuffer: 1 << 26, env: { ...process.env, BUN_JSC_maxPerThreadStackUsage: "200000" } });
+    expect([r.status, r.stderr]).toEqual([1, ""]);
+    expect(r.stdout).toContain("advisory D3-repeated-endpoint: 75000");
+  }, 30_000);
+  test("D3 takes no reference to a source file of another language as a target", () => {
+    expect(found('log("engine.hpp:308 App.java:40 main.tf:12 View.vue:30 a.kt:11");\n')).toEqual([]);
+  });
+  test("D3 a host never borrows the port of the next object or mapping", () => {
+    const text = [
+      'x = [\n  { host: "a.example" },\n  { port: 5432 },\n];', 'x = {\n  host: "b.example",\n};\ny = { port: 5432 };',
+      'host: "c.example"\n\nport: 5432', 'd:\n  host: "d.example"\ne:\n  port: 5432', 'host = "e.example"\nhost = "f.example"\nport = 5432',
+      'x = { host: "g.example", tls: { on: true },\n  port: 5432 };', 'x = { port: 5432, host: "h.example" };',
+    ].join("\n\n");
+    expect(found(text)).toEqual(["f.example:5432", "g.example:5432", "h.example:5432"]);
+  });
+  test("D3 a numeric host must be a whole IPv4 address", () => {
+    expect(found('v("1.2.3:40 999.1.1.1:80 1.2.3.4.5:80 127.0.0.1:5432");\n')).toEqual(["127.0.0.1:5432"]);
+  });
+  test("D3 skips the value of an image key", () => {
+    expect(found('image: example.tool:16\n- image: "registry.example:5000/img:tag"\nurl: db.example:5432\n')).toEqual(["db.example:5432"]);
+  });
+  test("D3 reads only the authority of a URL", () => {
+    expect(found('v("https://db.example:5432/path/artifact.example:2026?q=other.example:2027");\n')).toEqual(["db.example:5432"]);
+  });
+  test("D3 a long line of distinct candidates builds no hit until a group reaches 3 files", () => {
+    const dir = repo({ "src/a.ts": `v("${Array.from({ length: 16_000 }, (_, i) => `h${i}.example:5432`).join(" ")}");\n` });
+    const start = performance.now();
+    expect(d3(dir)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(3000);
+  }, 30_000);
+  test("D3 does not count a home named with a ./ path", () => {
+    const u = 'u: "db.example:5432"\n';
+    expect(d3(repo({ "loader.ts": "// plumbline: home ./settings.yaml\n", "settings.yaml": u, "a.yml": u, "b.yml": u }))).toEqual([]);
+  });
+  test("D3 takes no reference to a tracked file as a target", () => {
+    const text = 'log("src/worker.ex:308", "db.example:5432");\n';
+    expect([...new Set(lits(d3(repo({ "src/worker.ex": "x\n", "src/a.ts": text, "src/b.ts": text, "src/c.ts": text }))))]).toEqual(["db.example:5432"]);
+  });
+  test("D3 reads only the authority of a URL that starts with //", () => {
+    expect(found('v("//cdn.example:443/x", "//web.example/payload/artifact.example:4400");\n')).toEqual(["cdn.example:443"]);
+  });
+});
+
+test("a postfix ! set off by whitespace still divides", () => {
+  for (const value of ["x !", "f() !", "a[0]\t!!", '"s" !', "é !", "x ! !", "x".padEnd(40) + "!"]) {
+    const line = `const n = ${value} / "a/ ".length; const h = "https://10.20.0.66";`;
+    expect([value, lits(added("src/a.ts", line))]).toEqual([value, ["10.20.0.66"]]);
+  }
+});
+
+test("a prefix ! after a keyword still opens a regex", () => {
+  expect(lits(added("src/a.ts", 'return ! /\\//.test(u) && "10.20.0.67";'))).toEqual(["10.20.0.67"]);
+});

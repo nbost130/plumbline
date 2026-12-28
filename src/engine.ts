@@ -6,7 +6,7 @@
 // override; a config home does not exempt host literals.
 //
 // Tiers: "warn" checks (H1 H2 H3 D1a) are precise enough to show an author at write time and to gate CI
-// against a baseline. "advisory" checks (D1c D2 K-* N) are report lines only and never fail anything.
+// against a baseline. "advisory" checks (D1c D2 D3 K-* N) are report lines only and never fail anything.
 // Secrets and env reads outside the loader belong to gitleaks and each repo's linter; they are not
 // reimplemented here.
 import { readFileSync, readdirSync, statSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants } from "node:fs";
@@ -118,9 +118,9 @@ export const GENERIC_IPS = new Set(["10.0.0.1", "172.16.0.1", "192.168.1.1", "19
 
 // ── Comment stripping (strings are kept: host literals live in strings) ──────────────────────────
 // A `/` opens a regex literal only where an operand is expected; elsewhere it divides or closes a JSX
-// tag, and after TypeScript's postfix `!`. The closing `/` may not be followed by `/`, `*`, a quote or a
+// tag, and after TypeScript's postfix `!`, spaced or not: a `!` is a prefix only if no value precedes it. The closing `/` may not be followed by `/`, `*`, a quote or a
 // non-flag letter, so a division misread never eats into a comment or a string.
-const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|(?<![\w$)\]!}"'`])!+|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
+const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|!(?<![\w$\u0080-\uffff)\]!}"'`]\s*!)(?:\s*!)*|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do)\s+!(?:\s*!)*|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
 const REGEX_LITERAL = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/(?![*/])(?=([dgimsuvy]*))\1(?![\w$"'`])/;
 export function stripComments(file: string, text: string): string[] {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
@@ -151,7 +151,7 @@ export function stripComments(file: string, text: string): string[] {
         if (c === "/" && n === "/") break;
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
         if (c === "/") {
-          const before = raw.slice(Math.max(0, end - 12), end); // never reread `line`: that is quadratic
+          const before = raw.slice(Math.max(0, end - 64), end); // never reread `line`: that is quadratic
           const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i, i + 2000)) : null;
           if (m) { line += m[0]; i += m[0].length - 1; end = i + 1; continue; }
         }
@@ -240,7 +240,7 @@ export function parseDirectives(file: string, text: string, d: Directives, as: s
     if (m[1] === "--" ? !dashComments : (code[i] ?? "").trim() !== "") return;
     const body = m[1] === "/*" || m[1] === "*" ? m[3].replace(/\*\/\s*$/, "") : m[3];
     const args = body.trim().split(/\s+/).filter(Boolean);
-    if (m[2] === "home" && args.length <= 1 && (!args[0] || PATH_ARG.test(args[0]))) d.homes.add(args[0] ?? as);
+    if (m[2] === "home" && args.length <= 1 && (!args[0] || PATH_ARG.test(args[0]))) d.homes.add(args[0] ? normalize(args[0]) : as);
     else if (m[2] === "registry" && args.length === 0) d.registries.add(as);
     else if (m[2] === "bind" && args.length === 2 && /^[A-Z][A-Z0-9_]*$/.test(args[0]) && FLAG_ARG.test(args[1])) d.binds.push({ key: args[0], flag: args[1], at: as });
     else if (m[2] === "installed-as" && args.length === 1 && args[0].startsWith("/") && PATH_ARG.test(args[0])) d.installedAs.push({ path: args[0], file: as });
@@ -374,6 +374,56 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
   return out;
 }
 
+// D3: the connection targets on each line, as host:port inside one literal, or as a quoted `host` with a
+// `port` in the same object, on that line or the next three. A host that ends in a file extension is a file:line reference.
+const D3_HOST = String.raw`(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)`;
+// The last lookahead drops `user.name:1234@host`, where the digits are a password.
+const D3_INLINE = new RegExp(String.raw`(?<![\w.-])(${D3_HOST}):(\d{2,5})(?!\w)(?![^\s"'\`/?#]{0,128}@)`, "gi");
+const D3_HOST_KEY = new RegExp(String.raw`\bhost(?:name)?\s*[:=]\s*["'\`](${D3_HOST})["'\`]`, "i");
+const D3_PORT_KEY = /\bport\s*[:=]\s*(?:Number\(\s*)?["'`]?(\d{2,5})\b/i;
+const D3_FILE_EXT = /\.(mdx?|txt|[mc]?[tj]s|[tj]sx|jsonc?|py|sh|bash|zsh|ya?ml|toml|sql|rs|go|rb|c|h|cc|hh|cpp|hpp|cxx|java|kts?|swift|cs|php|scala|lua|dart|vue|svelte|scss|xml|ini|cfg|properties|gradle|tf|proto|lock|log|html|css|service|timer|socket|path|conf|nft|env)$/i;
+// The inline form does not read `image:` tags, or anything after the authority of a URL.
+const d3Inline = (ln: string) => ln.replace(/(\bimage["']?\s*:\s*)["']?[^\s"',}]+/gi, "$1").replace(/((?<![\w.%~\]\/-])\/\/[^\s"'`\/?#]*)[\/?#][^\s"'`]*/g, "$1");
+// The host key's own object or mapping, four lines at most: from the bracket that opens it on this line to
+// the one that closes it, a blank line, a dedent or another host key.
+function d3Own(lines: string[], raw: string[], i: number, at: number): string {
+  let from = at;
+  for (let depth = 0; from > 0; from--) {
+    const c = lines[i][from - 1];
+    if (c === "}" || c === "]") depth++;
+    else if ((c === "{" || c === "[") && depth-- === 0) break;
+  }
+  let out = "", depth = 0;
+  for (let j = i; j < Math.min(i + 4, lines.length); j++) {
+    const ln = j === i ? lines[i].slice(from) : lines[j];
+    if (j > i && !raw[j].trim()) break;
+    if (j > i && ln.trim() && (ln.search(/\S/) < lines[i].search(/\S/) || D3_HOST_KEY.test(ln))) break;
+    for (let k = 0; k < ln.length; k++) {
+      if (ln[k] === "{" || ln[k] === "[") depth++;
+      else if ((ln[k] === "}" || ln[k] === "]") && depth-- === 0) return out + ln.slice(0, k);
+    }
+    out += ln + "\n";
+  }
+  return out;
+}
+function endpoints(lines: string[], raw: string[]): { line: number; target: string }[] {
+  const out: { line: number; target: string }[] = [];
+  const seen = new Set<string>();                        // one site per target and line: D3 counts files
+  const add = (line: number, host: string, port: number) => {
+    if (port < 10 || port > 65535 || D3_FILE_EXT.test(host) || (/^[\d.]+$/.test(host) && !(host.split(".").length === 4 && host.split(".").every((o) => Number(o) <= 255)))) return;
+    const target = `${host.toLowerCase()}:${port}`;
+    if (!seen.has(`${line} ${target}`)) { seen.add(`${line} ${target}`); out.push({ line, target }); }
+  };
+  lines.forEach((ln, i) => {
+    for (const m of d3Inline(ln).matchAll(D3_INLINE)) add(i + 1, m[1], Number(m[2]));
+    const h = D3_HOST_KEY.exec(ln);
+    if (!h) return;
+    const p = D3_PORT_KEY.exec(d3Own(lines, raw, i, h.index));
+    if (p) add(i + 1, h[1], Number(p[1]));
+  });
+  return out;
+}
+
 // ── Repo check ────────────────────────────────────────────────────────────────────────────────────
 export type CheckResult = { hits: Hit[]; homes: string[]; files: number };
 export function check(repo: string, opts: { extraDirectives?: string; hosts?: string[] } = {}): CheckResult {
@@ -409,12 +459,16 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   const unitDeclared = new Set<string>();          // declared by a unit's Environment= (the consumer may be external)
   const shellBare = new Set<string>();             // shell keys only ever read bare ($K): could be inherited locals, not env
   const shellDefaulted = new Set<string>();        // shell keys read with ${K:-v} / ${K:=v} / ${K:?}: an override point
+  const targets = new Map<string, { file: string; line: number; raw: string }[]>(); // host:port -> sites; hits are built only for repeats
 
   for (const [f, text] of texts) {
     const rawLines = text.split("\n");
     const lines = stripComments(f, text);
     const envFormat = isEnvFormat(f, d);
-    hits.push(...warnHits(f, text, d, rules));
+    for (const h of warnHits(f, text, d, rules)) hits.push(h);  // never push(...many): it overflows the stack
+    if (!envFormat && !isHome(f) && !d.registries.has(f)) for (const e of endpoints(lines, rawLines)) {
+      const a = targets.get(e.target) ?? []; a.push({ file: f, line: e.line, raw: rawLines[e.line - 1] ?? "" }); targets.set(e.target, a);
+    }
     const isShell = /\.(sh|bash|zsh)$|(^|\/)(bin|host|ops|scripts?)\/[^/.]+$|\.service$|\.timer$/.test(f) || envFormat;
     const readRes = isShell ? [SH_READ] : /\.py$/.test(f) ? [PY_READ] : [JS_READ];
     const localVars = isShell ? new Set([...text.matchAll(/(?:^|[\s;&|()])([A-Z][A-Z0-9_]{2,})=|\bfor\s+([A-Z][A-Z0-9_]{2,})\s+in\b|\b(?:read|mapfile|readarray|coproc)\s+(?:-\w+\s+)*([A-Z][A-Z0-9_]{2,})/gm)].map((m) => m[1] ?? m[2] ?? m[3])) : new Set<string>();
@@ -451,7 +505,9 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
       }
     });
   }
-  for (const [, defs] of defaults) if (new Set(defs.map((x) => x.file)).size > 1) hits.push(...defs);
+  for (const [, defs] of defaults) if (new Set(defs.map((x) => x.file)).size > 1) for (const h of defs) hits.push(h);
+  const names = new Set(tracked.map((p) => basename(p).toLowerCase())); // `worker.ex:308` names a file, not a host
+  for (const [target, sites] of targets) if (!names.has(target.slice(0, target.lastIndexOf(":"))) && new Set(sites.map((x) => x.file)).size >= 3) for (const s of sites) hits.push(mkHit("D3-repeated-endpoint", "advisory", s.file, s.line, s.raw, target));
   // K: dead and undeclared keys (only meaningful where the repo declares keys at all)
   if (declared.size) {
     for (const [k, at] of declared) {
