@@ -799,4 +799,18 @@ describe("review leftovers", () => {
       'run("cd x && grep -q \'a --level WARN\' log")',
     ]) expect([t, added("ops/check.sh", t, level())]).toEqual([t, []]);
   });
+  test("a relative external directives file cannot collide with a tracked <extra>/ path", () => {
+    const ext = tmp("pl-r4-");
+    writeFileSync(join(ext, "a.ts"), "// plumbline: registry\n");
+    const dir = repo({ "<extra>/a.ts": 'const ip = "10.20.0.1";\n' });
+    const run = (cmd: string[]) => spawnSync(process.execPath, [CLI, ...cmd, "--extra-directives", "a.ts"], { cwd: ext, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", XDG_CONFIG_HOME: "/nonexistent" } });
+    expect(run(["check", dir]).status).toBe(1);
+    expect(run(["staged", dir, "--block"]).status).toBe(1);
+  });
+  test("an external directives file is listed as a home by its basename", () => {
+    const ext = join(tmp("pl-r4home-"), "shared.sh");
+    writeFileSync(ext, "# plumbline: home\n");
+    const out = cli(["check", repo({ "a.ts": "const x = 1;\n" }), "--extra-directives", ext]).stdout;
+    expect(out).toContain("homes=shared.sh ");
+  });
 });

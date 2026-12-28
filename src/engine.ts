@@ -220,6 +220,8 @@ const DIRECTIVE = /^[ \t]*(#|\/\/|--|\/\*|\*)[ \t]*plumbline:[ \t]*(home|registr
 const PATH_ARG = /^[\w.@/-]+$/;
 const FLAG_ARG = /^--[a-z][a-z0-9-]*$/;
 // Only lines that are entirely comment count: a directive-looking line inside a string is not one.
+// The identity of an external directives file: no tracked path can hold a NUL.
+const externalId = (path: string) => `\0${basename(path)}`;
 // `as` is the identity file-scoped directives (home, registry, installed-as) attach to; it defaults to
 // `file`, whose extension picks the comment syntax. An external directives file gets an identity that
 // cannot equal a repo path, so its registry marker never exempts a repo file of the same name.
@@ -364,7 +366,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   const d = emptyDirectives();
   const texts = new Map<string, string>();
   for (const f of scan) { const t = read(f); if (t !== null) { texts.set(f, t); parseDirectives(f, t, d); } }
-  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readRegularFile(opts.extraDirectives, "extra directives"), d, `<extra>/${opts.extraDirectives}`);
+  if (opts.extraDirectives) parseDirectives(basename(opts.extraDirectives), readRegularFile(opts.extraDirectives, "extra directives"), d, externalId(opts.extraDirectives));
   for (const f of scan) if (CONVENTION_HOME.test(f)) d.homes.add(f);
   for (const x of d.installedAs) d.homes.add(x.file);
   const isHome = (f: string) => d.homes.has(f);
@@ -436,7 +438,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   }
   // N: unitless duration key names (declared keys only)
   for (const [k, at] of declared) if (UNITLESS.test(k)) hits.push(mkHit("N-unitless-key", "advisory", at.slice(0, at.lastIndexOf(":")), Number(at.slice(at.lastIndexOf(":") + 1)), k, k));
-  return { hits, homes: [...d.homes], files: scan.length };
+  return { hits, homes: [...new Set([...d.homes].map((h) => h.replace("\0", "")))], files: scan.length };
 }
 
 // A FIFO or device named where a file is expected would block readFileSync forever; refuse it instead.
@@ -459,7 +461,7 @@ export function repoDirectives(repo: string, opts: { index?: boolean; extraDirec
     parseDirectives(f, text, d);
   }
   const extra = opts.extraDirectives ?? process.env.PLUMBLINE_EXTRA_DIRECTIVES;
-  if (extra) parseDirectives(basename(extra), readRegularFile(extra, "extra directives"), d, `<extra>/${extra}`);
+  if (extra) parseDirectives(basename(extra), readRegularFile(extra, "extra directives"), d, externalId(extra));
   return d;
 }
 
