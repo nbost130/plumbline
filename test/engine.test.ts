@@ -831,4 +831,16 @@ describe("review leftovers", () => {
     for (const file of ["fleet/known.ts", "./fleet/known.ts", "host/app.conf", "./host/app.conf"])
       expect([file, added(file, 'BRIDGE="10.20.0.1"', d)]).toEqual([file, []]);
   });
+  test("a slash after a postfix ! or before a quoted path is division, not a regex", () => {
+    for (const t of [
+      'const n = x! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = f()! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = a[0]!! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = "s"! / "a/ ".length; const h = "https://10.20.0.66";',
+      'const n = `t`! / "a/ ".length; const h = "https://10.20.0.66";',
+      'return <p>Path: / "a/b" <a href="http://10.20.0.66">x</a></p>;',
+    ]) expect([t, lits(added("src/a.tsx", t))]).toEqual([t, ["10.20.0.66"]]);
+    const negated = 'const ok = !!/https?:\\/\\//.test(u) && "10.20.0.66";';
+    expect(lits(added("src/a.ts", negated))).toEqual(["10.20.0.66"]);
+  });
 });

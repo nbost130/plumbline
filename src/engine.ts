@@ -118,9 +118,10 @@ export const GENERIC_IPS = new Set(["10.0.0.1", "172.16.0.1", "192.168.1.1", "19
 
 // ── Comment stripping (strings are kept: host literals live in strings) ──────────────────────────
 // A `/` opens a regex literal only where an operand is expected; elsewhere it divides or closes a JSX
-// tag. The closing `/` may not be followed by `/` or `*`, so a misread never eats into a real comment.
-const BEFORE_REGEX = /(?:^|[(,=:[!&|?{;*%^~]|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
-const REGEX_LITERAL = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/(?![*/])/;
+// tag, and after TypeScript's postfix `!`. The closing `/` may not be followed by `/`, `*`, a quote or a
+// non-flag letter, so a division misread never eats into a comment or a string.
+const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|(?<![\w$)\]!}"'`])!+|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
+const REGEX_LITERAL = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/(?![*/])(?=([dgimsuvy]*))\1(?![\w$"'`])/;
 export function stripComments(file: string, text: string): string[] {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
   const out: string[] = [];
