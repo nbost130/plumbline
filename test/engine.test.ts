@@ -813,4 +813,13 @@ describe("review leftovers", () => {
     const out = cli(["check", repo({ "a.ts": "const x = 1;\n" }), "--extra-directives", ext]).stdout;
     expect(out).toContain("homes=shared.sh ");
   });
+  test("a CIDR after a doubled slash in a URL path is not a host; the authority still is", () => {
+    for (const t of [
+      'const u = "https://example.com//10.20.0.0/24";',
+      'const u = "https://example.com:8080//10.20.0.0/24";',
+      'const u = "//example.com/x//10.20.0.0/24";',
+    ]) expect([t, added("src/a.ts", t)]).toEqual([t, []]);
+    for (const t of ['fetch("http://10.20.0.66/24")', 'fetch("//10.20.0.66/24")', 'fetch("https://u@10.20.0.66/24")', 'fetch("https://example.com/?next=http://10.20.0.66/24")'])
+      expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["10.20.0.66"]]);
+  });
 });
