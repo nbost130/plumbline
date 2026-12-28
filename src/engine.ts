@@ -6,7 +6,7 @@
 // override; a config home does not exempt host literals.
 //
 // Tiers: "warn" checks (H1 H2 H3 D1a) are precise enough to show an author at write time and to gate CI
-// against a baseline. "advisory" checks (D1c D2 K-* N) are report lines only and never fail anything.
+// against a baseline. "advisory" checks (D1c D2 D3 K-* N) are report lines only and never fail anything.
 // Secrets and env reads outside the loader belong to gitleaks and each repo's linter; they are not
 // reimplemented here.
 import { readFileSync, readdirSync, statSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants } from "node:fs";
@@ -374,6 +374,32 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
   return out;
 }
 
+// D3: the connection targets on each line, as host:port inside one literal, or as a quoted `host` with a
+// `port` on that line or the next three. A host that ends in a file extension is a file:line reference.
+const D3_HOST = String.raw`(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)`;
+// The last lookahead drops `user.name:1234@host`, where the digits are a password.
+const D3_INLINE = new RegExp(String.raw`(?<![\w.-])(${D3_HOST}):(\d{2,5})(?!\w)(?![^\s"'\`/?#]{0,128}@)`, "gi");
+const D3_HOST_KEY = new RegExp(String.raw`\bhost(?:name)?\s*[:=]\s*["'\`](${D3_HOST})["'\`]`, "i");
+const D3_PORT_KEY = /\bport\s*[:=]\s*(?:Number\(\s*)?["'`]?(\d{2,5})\b/i;
+const D3_FILE_EXT = /\.(mdx?|txt|[mc]?[tj]s|[tj]sx|jsonc?|py|sh|bash|zsh|ya?ml|toml|sql|rs|go|rb|lock|log|html|css|service|timer|socket|path|conf|nft|env)$/i;
+function endpoints(lines: string[]): { line: number; target: string }[] {
+  const out: { line: number; target: string }[] = [];
+  const seen = new Set<string>();                        // one site per target and line: D3 counts files
+  const add = (line: number, host: string, port: number) => {
+    if (port < 10 || port > 65535 || D3_FILE_EXT.test(host) || /^\d+\.\d+$/.test(host)) return;
+    const target = `${host.toLowerCase()}:${port}`;
+    if (!seen.has(`${line} ${target}`)) { seen.add(`${line} ${target}`); out.push({ line, target }); }
+  };
+  lines.forEach((ln, i) => {
+    for (const m of ln.matchAll(D3_INLINE)) add(i + 1, m[1], Number(m[2]));
+    const h = D3_HOST_KEY.exec(ln);
+    if (!h) return;
+    const p = lines.slice(i, i + 4).map((l) => D3_PORT_KEY.exec(l)).find(Boolean);
+    if (p) add(i + 1, h[1], Number(p[1]));
+  });
+  return out;
+}
+
 // ── Repo check ────────────────────────────────────────────────────────────────────────────────────
 export type CheckResult = { hits: Hit[]; homes: string[]; files: number };
 export function check(repo: string, opts: { extraDirectives?: string; hosts?: string[] } = {}): CheckResult {
@@ -409,12 +435,16 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
   const unitDeclared = new Set<string>();          // declared by a unit's Environment= (the consumer may be external)
   const shellBare = new Set<string>();             // shell keys only ever read bare ($K): could be inherited locals, not env
   const shellDefaulted = new Set<string>();        // shell keys read with ${K:-v} / ${K:=v} / ${K:?}: an override point
+  const targets = new Map<string, Hit[]>();        // host:port -> sites outside homes and registries
 
   for (const [f, text] of texts) {
     const rawLines = text.split("\n");
     const lines = stripComments(f, text);
     const envFormat = isEnvFormat(f, d);
     hits.push(...warnHits(f, text, d, rules));
+    if (!envFormat && !isHome(f) && !d.registries.has(f)) for (const e of endpoints(lines)) {
+      const a = targets.get(e.target) ?? []; a.push(mkHit("D3-repeated-endpoint", "advisory", f, e.line, rawLines[e.line - 1] ?? "", e.target)); targets.set(e.target, a);
+    }
     const isShell = /\.(sh|bash|zsh)$|(^|\/)(bin|host|ops|scripts?)\/[^/.]+$|\.service$|\.timer$/.test(f) || envFormat;
     const readRes = isShell ? [SH_READ] : /\.py$/.test(f) ? [PY_READ] : [JS_READ];
     const localVars = isShell ? new Set([...text.matchAll(/(?:^|[\s;&|()])([A-Z][A-Z0-9_]{2,})=|\bfor\s+([A-Z][A-Z0-9_]{2,})\s+in\b|\b(?:read|mapfile|readarray|coproc)\s+(?:-\w+\s+)*([A-Z][A-Z0-9_]{2,})/gm)].map((m) => m[1] ?? m[2] ?? m[3])) : new Set<string>();
@@ -452,6 +482,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
     });
   }
   for (const [, defs] of defaults) if (new Set(defs.map((x) => x.file)).size > 1) hits.push(...defs);
+  for (const [, sites] of targets) if (new Set(sites.map((x) => x.file)).size >= 3) hits.push(...sites);
   // K: dead and undeclared keys (only meaningful where the repo declares keys at all)
   if (declared.size) {
     for (const [k, at] of declared) {

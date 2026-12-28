@@ -871,3 +871,59 @@ describe("review leftovers", () => {
     expect(() => checkStaged(dir, { hosts: HOSTS, extraDirectives: ext })).toThrow(/not a regular file/);
   });
 });
+
+describe("D3 repeated endpoints", () => {
+  const d3 = (dir: string) => check(dir, { hosts: HOSTS }).hits.filter((h) => h.rule === "D3-repeated-endpoint");
+  const at = (dir: string) => d3(dir).map((h) => `${h.file}:${h.line} ${h.literal}`).sort();
+  const url = 'export const u = "postgres://app:pw@db.example:5432/x";\n';
+  const three = { "src/a.ts": url, "src/b.ts": url, "src/c.ts": url };
+  test("D3 flags one target in 3 files, inline and host/port pair forms together", () => {
+    const dir = repo({
+      "src/a.ts": url,
+      "src/b.ts": 'connect({\n  host: "DB.example",\n  port: 5432,\n});\n',
+      "ops/c.sh": "curl db.example:5432\n",
+    });
+    expect(at(dir)).toEqual(["ops/c.sh:1 db.example:5432", "src/a.ts:1 db.example:5432", "src/b.ts:2 db.example:5432"]);
+    expect(d3(dir).map((h) => h.tier)).toEqual(["advisory", "advisory", "advisory"]);
+  });
+  test("D3 counts distinct files: 2 files pass however often, a third flags", () => {
+    const dir = repo({ "src/a.ts": url.repeat(3), "src/b.ts": url });
+    expect(d3(dir)).toEqual([]);
+    write(dir, { "src/c.ts": url });
+    g(dir, "add", "src/c.ts");
+    expect(d3(dir)).toHaveLength(5);
+  });
+  test("D3 never takes a file:line reference or a numeric password as a target", () => {
+    const text = 'log("see engine.ts:308, run.sh:12 and app.service:40");\nconst s = { host: "main.py", port: 80 };\nconst d = "amqp://app.user:12345@db.example:5432";\n';
+    const dir = repo({ "src/a.ts": text, "src/b.ts": text, "src/c.ts": text });
+    expect([...new Set(lits(d3(dir)))]).toEqual(["db.example:5432"]);
+  });
+  test("D3 does not count test files, config homes, registries or env-format files", () => {
+    const dir = repo({
+      "src/a.ts": url, "src/b.ts": url,
+      "src/a.test.ts": url, "test/c.ts": url, "fixtures/d.ts": url,
+      "src/config.ts": url, "config.env": "DB=db.example:5432\n", "src/known.ts": "// plumbline: registry\n" + url,
+    });
+    expect(d3(dir)).toEqual([]);
+    write(dir, { "src/c.ts": url });
+    g(dir, "add", "src/c.ts");
+    expect(d3(dir).map((h) => h.file).sort()).toEqual(["src/a.ts", "src/b.ts", "src/c.ts"]);
+  });
+  test("D3 is advisory: it never fails check, staged or added, and it can be baselined", () => {
+    const dir = repo(three);
+    const report = cli(["check", dir]);
+    expect(report.status).toBe(0);
+    expect(report.stdout).toContain("advisory D3-repeated-endpoint: 3");
+    expect(cli(["staged", dir, "--block"]).status).toBe(0);
+    expect(cli(["added", dir, "src/d.ts"], url).stdout.trim()).toBe("[]");
+    const base = join(tmp("plumbline-d3-"), "b.json");
+    expect(cli(["check", dir, "--write-baseline", base]).status).toBe(0);
+    const after = cli(["check", dir, "--baseline", base]);
+    expect(after.status).toBe(0);
+    expect(after.stdout).not.toContain("D3-repeated-endpoint");
+  });
+  test("D3 known false class: a target only mentioned in prose strings still flags", () => {
+    const prose = 'const help = "the server used to listen on db.example:5432";\n';
+    expect(d3(repo({ "src/a.ts": prose, "src/b.ts": prose, "src/c.ts": prose }))).toHaveLength(3);
+  });
+});

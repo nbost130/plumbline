@@ -51,12 +51,17 @@ startup and stops on a bad value.
 | D1a-bound-flag-literal | warn | a literal value for a flag that a `bind` directive ties to a config key |
 | D1c-default-multi-home | advisory | the same key given a default in two or more files |
 | D2-tunable-outside-home | advisory | a named timeout, limit or port constant defined outside the home |
+| D3-repeated-endpoint | advisory | the same `host:port` target in 3 or more files outside the config home |
 | K-declared-unread | advisory | a key declared in an env-format home that nothing reads |
 | K-read-undeclared | advisory | a key read in code that no home declares |
 | N-unitless-key | advisory | a duration key without a unit suffix (`_MS`, `_SEC`, `_BYTES`, ...) |
 
 **Warn**-tier checks fail CI when a new hit is not in the baseline, and print in pre-commit. **Advisory**
 checks are report lines and never fail.
+
+D3 reads `host:port` inside one literal, and a quoted `host` with a `port` on the same line or the next
+three. It skips tests, docs, config homes, registries, env-format files and `file.ext:line` references.
+It does not read what a string is for, so a target that is only mentioned in prose still counts.
 
 Terminal output names the rule, file, line and matched value; source lines appear only with `--json`
 and in `added` output. Exit codes: 0 clean, 1 new warn-tier hits, 2 usage error or the check could not
