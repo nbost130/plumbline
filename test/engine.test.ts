@@ -757,4 +757,23 @@ describe("review leftovers", () => {
     g(dir, "add", "-A");
     expect(lits(check(dir, { hosts: HOSTS }).hits)).toEqual(["10.20.0.1"]);
   });
+  test("a regex literal holding // does not hide a host later on the line", () => {
+    for (const t of [
+      'const s = `${ /https?:\\/\\//.test(u) ? "10.20.0.1" : "" }`;',
+      'const ok = /https?:\\/\\//.test(u), h = "10.20.0.1";',
+      'return /^\\/\\//.test(u) || "10.20.0.1";',
+      'const f = (u) => /[//]"/.test(u) && "10.20.0.1";',
+    ]) expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["10.20.0.1"]]);
+  });
+  test("a slash that is division or a JSX closer still lets the comment be stripped", () => {
+    for (const t of [
+      "const n = total / 2; // was 10.20.0.1",
+      "const n = (a + b) / 2 / c; // was 10.20.0.1",
+      'const n = i++ / 2 + "a/b".length; // was 10.20.0.1',
+      "const n = x! / 2; // was 10.20.0.1",
+      "return <A b={c} /> // was 10.20.0.1",
+      "  /> // was 10.20.0.1",
+      "const e = <p>a</p>; // was 10.20.0.1",
+    ]) expect([t, added("src/a.tsx", t)]).toEqual([t, []]);
+  });
 });

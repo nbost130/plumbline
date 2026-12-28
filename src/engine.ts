@@ -117,6 +117,10 @@ export const OS_ENV = /^(HOME|PATH|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TMP|TEMP
 export const GENERIC_IPS = new Set(["10.0.0.1", "172.16.0.1", "192.168.1.1", "192.168.0.1", "100.100.100.100", "10.0.0.0", "100.64.0.0", "172.16.0.0", "192.168.0.0"]);
 
 // ── Comment stripping (strings are kept: host literals live in strings) ──────────────────────────
+// A `/` opens a regex literal only where an operand is expected; elsewhere it divides or closes a JSX
+// tag. The closing `/` may not be followed by `/` or `*`, so a misread never eats into a real comment.
+const BEFORE_REGEX = /(?:^|[(,=:[!&|?{;*%^~]|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
+const REGEX_LITERAL = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/(?![*/])/;
 export function stripComments(file: string, text: string): string[] {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
   const out: string[] = [];
@@ -144,6 +148,11 @@ export function stripComments(file: string, text: string): string[] {
         if (c === "`") { stack.push("tpl"); line += c; continue; }
         if (c === "/" && n === "/") break;
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
+        if (c === "/") {
+          const before = line.trimEnd().slice(-12);
+          const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i)) : null;
+          if (m) { line += m[0]; i += m[0].length - 1; continue; }
+        }
         if (typeof top === "number") {
           if (c === "{") stack[stack.length - 1] = top + 1;
           else if (c === "}") { if (top === 0) stack.pop(); else stack[stack.length - 1] = top - 1; }
