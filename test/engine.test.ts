@@ -763,6 +763,7 @@ describe("review leftovers", () => {
       'const ok = /https?:\\/\\//.test(u), h = "10.20.0.1";',
       'return /^\\/\\//.test(u) || "10.20.0.1";',
       'const f = (u) => /[//]"/.test(u) && "10.20.0.1";',
+      'const ok = !!/https?:\\/\\//.test(u) && "10.20.0.1";',
     ]) expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["10.20.0.1"]]);
   });
   test("a slash that is division or a JSX closer still lets the comment be stripped", () => {
@@ -840,8 +841,6 @@ describe("review leftovers", () => {
       'const n = `t`! / "a/ ".length; const h = "https://10.20.0.66";',
       'return <p>Path: / "a/b" <a href="http://10.20.0.66">x</a></p>;',
     ]) expect([t, lits(added("src/a.tsx", t))]).toEqual([t, ["10.20.0.66"]]);
-    const negated = 'const ok = !!/https?:\\/\\//.test(u) && "10.20.0.66";';
-    expect(lits(added("src/a.ts", negated))).toEqual(["10.20.0.66"]);
   });
   test("a long slash-heavy line is scanned in linear time", () => {
     const line = "x/".repeat(200_000); // 400 KB: seconds when each slash rereads the line
@@ -849,13 +848,13 @@ describe("review leftovers", () => {
     expect(added("src/a.ts", line)).toEqual([]);
     expect(performance.now() - start).toBeLessThan(1000);
   });
-  test("grep counts only in command position, and no grep v0.1.9 reported is skipped", () => {
-    for (const t of [
-      `agent --label "grep" --script 'runner --level WARN'`,
-      `agent --tool rg --script 'runner --level WARN'`,
-      `echo grep "x --level WARN"`,
-      `sh -c 'grep -q "a --level WARN" log'`,
-    ]) expect([t, rules(added("ops/run.sh", t, level()))]).toEqual([t, ["D1a-bound-flag-literal"]]);
+  const flagged = (cmds: string[]) => {
+    for (const t of cmds) expect([t, rules(added("ops/run.sh", t, level()))]).toEqual([t, ["D1a-bound-flag-literal"]]);
+  };
+  test("a quoted grep impersonator hides nothing that 0.1.9 reported", () =>
+    flagged([`agent --label "grep" --script 'runner --level WARN'`, `sh -c 'grep -q "a --level WARN" log'`]));
+  test("grep counts only in command position, past wrappers and option values", () => {
+    flagged([`agent --tool rg --script 'runner --level WARN'`, `echo grep "x --level WARN"`]);
     for (const t of [
       "rg --ignore-file /dev/null 'x --level WARN'",
       "rg -r y 'a --level WARN' log",
