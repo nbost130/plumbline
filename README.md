@@ -11,7 +11,7 @@ Measures a repo against its own rules. Each check is a tool, and each repo picks
 Tool #1, `config-home`, finds configuration values that were typed into code instead of living in the
 repo's **config home**.
 
-On npm as `plumline` (the plum is the b). The command answers to both `plumbline` and `plumline`.
+The package is named `plumline` (the plum is the b) and installs from GitHub, `github:nbost130/plumbline#<tag>`; it is not on npm. The command answers to both `plumbline` and `plumline`.
 
 ## plumbline.json
 
@@ -77,13 +77,13 @@ linter, for example Biome `noProcessEnv`).
 
 ```sh
 # CI: fail on new warn-tier hits
-bunx plumline@0.1.10 check .
+bunx github:nbost130/plumbline#v0.1.10 check .
 # accept today's debt once
-bunx plumline@0.1.10 check . --write-baseline plumbline.baseline.json
+bunx github:nbost130/plumbline#v0.1.10 check . --write-baseline plumbline.baseline.json
 # pre-commit: added lines only; warns, or fails with --block
-bunx plumline@0.1.10 staged . [--block]
+bunx github:nbost130/plumbline#v0.1.10 staged . [--block]
 # write-time guard: JSON hits for the added text of one file
-echo "$text" | bunx plumline@0.1.10 added . src/file.ts
+echo "$text" | bunx github:nbost130/plumbline#v0.1.10 added . src/file.ts
 ```
 
 As a library: `import { check, checkAdded, checkStaged } from "plumline"`. To get the same host list
@@ -175,7 +175,7 @@ name inside a comma-separated list.
 Private names usually stay out of the repo, so CI gets them from a secret:
 
 ```yaml
-- run: bunx plumline check .
+- run: bunx github:nbost130/plumbline#v0.1.10 check .
   env:
     FLEET_HOSTS: ${{ secrets.FLEET_HOSTS }}
 ```

@@ -120,9 +120,37 @@ export const GENERIC_IPS = new Set(["10.0.0.1", "172.16.0.1", "192.168.1.1", "19
 // ── Comment stripping (strings are kept: host literals live in strings) ──────────────────────────
 // A `/` opens a regex literal only where an operand is expected; elsewhere it divides or closes a JSX
 // tag, and after TypeScript's postfix `!`, spaced or not: a `!` is a prefix only if no value precedes it. The closing `/` may not be followed by `/`, `*`, a quote or a
-// non-flag letter, so a division misread never eats into a comment or a string.
+// non-flag letter, so a division misread never eats into a comment or a string. The `)` of `if`, `while`,
+// `for` or `with` ends a condition, so a `/` after it opens a regex; the keyword must be whole and not a
+// property name (`obj.if(1) / 2` divides). A `/` that starts a line opens a regex: after a line break the
+// previous token cannot tell (`break`, `import "x"`, `type T = string` end a statement with no `;`), and
+// misreading a regex as a division is what hides a host.
 const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|!(?<![\w$\u0080-\uffff)\]!}"'`]\s*!)(?:\s*!)*|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do)\s+!(?:\s*!)*|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
-const REGEX_LITERAL = /^\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/(?![*/])(?=([dgimsuvy]*))\1(?![\w$"'`])/;
+// Read against the code just before the `(`, with block comments blanked, so `obj./* c */if` is still a property.
+const CONTROL_OPEN = /(?<![\w$#\u0080-\uffff])(?<!\.\s*)(?:if|while|for|with|for\s+await)\s*$/;
+// Past the end of the regex literal that opens at raw[i], flags included, or -1 when none closes on the
+// line. One pass with no length cap: an escape skips a character, and a class `[...]` may hold a `/`.
+// Each walk spends what it reads from the line's budget; once that is gone a walk stops at 2,000
+// characters, so a pathological line (many unclosed `[`) stays linear. A walk cut off there returns -2:
+// it is unknown whether a regex is open, so the caller keeps the rest of the line rather than guess.
+function regexEnd(raw: string, i: number, budget: { left: number }): number {
+  if (raw[i + 1] === "*" || raw[i + 1] === "/") return -1;
+  const stop = budget.left > 0 ? raw.length : Math.min(raw.length, i + 2000);
+  let j = i + 1, cls = false;
+  for (; j < stop; j++) {
+    const c = raw[j];
+    if (c === "\\") { j++; continue; }
+    if (cls) { if (c === "]") cls = false; continue; }
+    if (c === "[") cls = true;
+    else if (c === "/") break;
+  }
+  budget.left -= j - i;
+  if (j >= stop) return stop < raw.length ? -2 : -1;
+  if (raw[j + 1] === "*" || raw[j + 1] === "/") return -1;
+  let k = j + 1;
+  while (k < raw.length && "dgimsuvy".includes(raw[k])) k++;
+  return k < raw.length && /[\w$"'`]/.test(raw[k]) ? -1 : k;
+}
 export function stripComments(file: string, text: string): string[] {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
   const out: string[] = [];
@@ -130,8 +158,13 @@ export function stripComments(file: string, text: string): string[] {
   // JS template strings nest (`a ${ `b` } c`) and span lines, so they live on a stack that survives the
   // line break: "tpl" is template text, a number is an open `${` with that many unclosed braces.
   const stack: ("tpl" | number)[] = [];
+  // Open parentheses (true for a control statement's condition), and whether the last `)` closed one.
+  // Both survive the line break, for a condition that spans lines.
+  const parens: boolean[] = [];
+  let controlClose = false;
   for (const raw of text.split("\n")) {
     let line = "";
+    const budget = { left: 32 * raw.length + 65536 };
     let q: string | null = null;           // an open '...' or "..." string; these never span lines
     let end = 0;                           // just past the last code token in `raw`: the regex lookbehind
     for (let i = 0; i < raw.length; i++) {
@@ -153,9 +186,14 @@ export function stripComments(file: string, text: string): string[] {
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
         if (c === "/") {
           const before = raw.slice(Math.max(0, end - 64), end); // never reread `line`: that is quadratic
-          const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i, i + 2000)) : null;
-          if (m) { line += m[0]; i += m[0].length - 1; end = i + 1; continue; }
+          if ((BEFORE_REGEX.test(before) && !(before === "" && n === ">")) || (before.endsWith(")") && controlClose)) {
+            const e = regexEnd(raw, i, budget);
+            if (e === -2) { line += raw.slice(i); end = raw.length; break; }
+            if (e > 0) { line += raw.slice(i, e); i = e - 1; end = e; continue; }
+          }
         }
+        if (c === "(") parens.push(CONTROL_OPEN.test(raw.slice(Math.max(0, end - 48), end).replace(/\/\*.*?\*\//g, " ").replace(/^.*?\*\//, " ")));
+        else if (c === ")") controlClose = parens.pop() ?? false;
         if (typeof top === "number") {
           if (c === "{") stack[stack.length - 1] = top + 1;
           else if (c === "}") { if (top === 0) stack.pop(); else stack[stack.length - 1] = top - 1; }
@@ -171,20 +209,47 @@ export function stripComments(file: string, text: string): string[] {
 }
 
 // ── Rules on one line of code ─────────────────────────────────────────────────────────────────────
-export type LineRule = { rule: string; re: RegExp; keep?: (literal: string) => boolean };
+export type LineRule = { rule: string; re: RegExp; keep?: (literal: string, line: string, at: number) => boolean };
 const validIp = (ip: string) => ip.split(".").every((o) => Number(o) <= 255) && !GENERIC_IPS.has(ip);
+const URL_SPAN = 2048;
+// Whether the host at `at`, just after `//` or `@`, is a URL's authority host. When a scheme comes earlier
+// in the same token, the nearest one decides: a special scheme other than file: skips extra slashes, the
+// authority ends at the first `/`, `?` or `#` outside a `${...}`, and the host follows any `user@`. With no
+// scheme, an `@` is a user@host and a `//` must not follow a host, port or path character, where it is
+// only a doubled slash. Every walk stays within URL_SPAN of `at`, so many candidates on one long line
+// cost linear time; past it the no-scheme rule decides.
+function atAuthority(line: string, at: number): boolean {
+  const plain = () => line[at - 1] === "@" || !/[\w.%~\]\/-]/.test(line[at - 3] ?? "");
+  const from = Math.max(0, at - URL_SPAN), window = line.slice(from, at), sep = window.lastIndexOf("://");
+  if (sep < 0 || /[\s"'`<>]/.test(window.slice(sep))) return plain();
+  let s = sep;
+  while (s > 0 && /[a-z0-9+.-]/i.test(window[s - 1])) s--;
+  const scheme = window.slice(s, sep).replace(/^[^a-z]+/i, "");
+  if (!scheme) return plain();
+  const special = /^(?:https?|wss?|ftp|file)$/i.test(scheme);
+  let i = from + sep + 3, j: number;
+  if (special && !/^file$/i.test(scheme)) while (line[i] === "/" || line[i] === "\\") i++;
+  for (j = i; j < line.length && j - i < URL_SPAN; j++) {
+    if (line[j] === "$" && line[j + 1] === "{") { const k = line.slice(j, i + URL_SPAN).indexOf("}"); if (k < 0) { j = i + URL_SPAN; break; } j += k; continue; }
+    if (/[/?#\s"'`<>]/.test(line[j]) || (special && line[j] === "\\")) break;
+  }
+  if (j - i >= URL_SPAN) return plain();
+  const user = line.slice(i, j).lastIndexOf("@");
+  return at === (user < 0 ? i : i + user + 1);
+}
 export function lineRules(hosts: string[]): LineRule[] {
   const hostAlt = hosts.map(esc).join("|");
-  // A configured host as a whole token: after user@ or //, or as the target of ssh/mosh.
-  const fleet = hostAlt ? `|(?:(?<=@)|(?<=\\/\\/)|(?<=\\b(?:ssh|mosh)\\s+(?:-[A-Za-z]+\\s+)*))(?:${hostAlt})(?:\\.local)?(?![\\w-])(?!\\.ts\\b)` : "";
+  // A configured host as a whole token: after user@ or //, or as the target of ssh/mosh. As in H2's URL
+  // authority form, the `//` must not follow a host, port or path, where it is only a doubled slash.
+  const fleet = hostAlt ? `|(?:(?<=@)|(?<=(?<![\\w.%~\\]\\/-])\\/\\/)|(?<=\\b(?:ssh|mosh)\\s+(?:-[A-Za-z]+\\s+)*))(?:${hostAlt})(?:\\.local)?(?![\\w-])(?!\\.ts\\b)` : "";
   return [
     // The directory is case-sensitive (/Users, /home): lowercase /users/me is an API route, not a home.
     // The name after it is any case, and the placeholder names are matched without regard to case.
     { rule: "H1-home-path", re: /(?<![\w$.{])\/(?:Users|home)\/(?!<)[A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9_-]/g, keep: (l) => !/^\/(?:Users|home)\/(?:your_user|runner|linuxbrew|user|example|shared)(?![A-Za-z0-9_-])/i.test(l) },
     // Not followed by another digit or octet, or by a CIDR suffix (/8, /24); a URL path is still a hit.
     { rule: "H2-private-ip", re: /(?<![\d.\w])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d|\/(?:3[0-2]|[12]?\d)(?![\w.-]))/g, keep: validIp },
-    // The URL authority form: the `//` must not follow a host, port or path, where it is only a doubled slash.
-    { rule: "H2-private-ip", re: /(?<=(?<![\w.%~\]\/-])\/\/|@)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d)/g, keep: validIp },
+    // The URL authority form: an IP after `//` or `@` counts only as the authority host (atAuthority).
+    { rule: "H2-private-ip", re: /(?<=\/\/|@)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?!\d|\.\d)/g, keep: (l, line, at) => validIp(l) && atAuthority(line, at) },
     { rule: "H3-fleet-host", re: new RegExp(`[a-z0-9-]+\\.[a-z0-9-]+\\.ts\\.net\\b${fleet}`, "gi") },
   ];
 }
@@ -365,7 +430,7 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
     const seen = new Set<string>();
     if (!registry) for (const r of rules) for (const m of ln.matchAll(r.re)) {
       const k = `${r.rule}\u0000${m.index}\u0000${m[0]}`;
-      if ((!r.keep || r.keep(m[0])) && !seen.has(k)) { seen.add(k); out.push(mkHit(r.rule, "warn", file, line, rawLine, m[0])); }
+      if ((!r.keep || r.keep(m[0], ln, m.index ?? 0)) && !seen.has(k)) { seen.add(k); out.push(mkHit(r.rule, "warn", file, line, rawLine, m[0])); }
     }
     for (const b of binds) for (const re of b.res) for (const m of ln.matchAll(re)) {
       if (quotedAfterGrep(ln, m.index ?? 0) && inSearchPattern(ln, m.index ?? 0)) continue;
@@ -418,6 +483,7 @@ function maskFile(lines: string[], file: string): { masked: string[]; inStrAtSta
     const raw = lines[li];
     if (yaml && D3_YAML_DOC.test(raw)) q = null;
     inStrAtStart[li] = q !== null || triple !== null || stack[stack.length - 1] === "tpl" ? 1 : 0;
+    const budget = { left: 32 * raw.length + 65536 };
     let out = "", end = 0, cont = false;
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i], n = raw[i + 1], top = stack[stack.length - 1];
@@ -449,8 +515,10 @@ function maskFile(lines: string[], file: string): { masked: string[]; inStrAtSta
       if (!jsLike && !yaml && c === "`") { q = c; out += c; end = i + 1; continue; }
       if (jsLike && c === "/") {
         const before = raw.slice(Math.max(0, end - 64), end);
-        const m = BEFORE_REGEX.test(before) && !(before === "" && n === ">") ? REGEX_LITERAL.exec(raw.slice(i, i + 2000)) : null;
-        if (m) { out += " ".repeat(m[0].length); i += m[0].length - 1; end = i + 1; continue; }
+        if (BEFORE_REGEX.test(before) && !(before === "" && n === ">")) {
+          const e = regexEnd(raw, i, budget);
+          if (e > 0) { out += " ".repeat(e - i); i = e - 1; end = e; continue; }
+        }
       }
       if (jsLike && typeof top === "number") {
         if (c === "{") stack[stack.length - 1] = top + 1;
