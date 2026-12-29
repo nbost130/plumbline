@@ -14,6 +14,7 @@ import { join, basename, normalize, sep } from "node:path";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { isIPv4, isIPv6 } from "node:net";
 
 export type Tier = "warn" | "advisory";
 // `fp` is the baseline fingerprint: rule + file + hash of the literal and the whole whitespace-normalized
@@ -439,53 +440,220 @@ export function warnHits(file: string, text: string, d: Directives, rules: LineR
   return out;
 }
 
-// D3: the connection targets on each line, as host:port inside one literal, or as a quoted `host` with a
-// `port` in the same object, on that line or the next three. A host that ends in a file extension is a file:line reference.
-const D3_HOST = String.raw`(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)`;
+// D3: the connection targets on each line, as host:port inside one literal (including scheme URLs with a
+// single-label host and bracketed IPv6), or as a `host` and `port` pair in either order within one object
+// or YAML mapping (within three lines). A host that ends in a file extension is a file:line reference.
+const D3_HOST = String.raw`(?:localhost|\[[0-9a-f:.]+\]|[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)`;
+const D3_IPV6_BARE = String.raw`[0-9a-f.]*:[0-9a-f.]*:[0-9a-f:.]*`;
+const D3_PAIR_HOST = String.raw`\[[0-9a-f:.]+\]|${D3_IPV6_BARE}|[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?`;
 // The last lookahead drops `user.name:1234@host`, where the digits are a password.
-const D3_INLINE = new RegExp(String.raw`(?<![\w.-])(${D3_HOST}):(\d{2,5})(?!\w)(?![^\s"'\`/?#]{0,128}@)`, "gi");
-const D3_HOST_KEY = new RegExp(String.raw`\bhost(?:name)?\s*[:=]\s*["'\`](${D3_HOST})["'\`]`, "i");
-const D3_PORT_KEY = /\bport\s*[:=]\s*(?:Number\(\s*)?["'`]?(\d{2,5})\b/i;
+const D3_INLINE = new RegExp(String.raw`(?<![\w.-])(${D3_HOST}):(\d{1,5})(?![\w:]|\.(?:[\w/?#]))(?![^\s"'\`/?#]{0,128}@)`, "gi");
+const D3_SCHEME_SINGLE = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/(?:[^\s"'`/?#@]*@)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?):(\d{1,5})(?=$|[\s"'`/?#),;}\]]|\.(?![\w/?#]))/gi;
+const D3_HOST_KEY = new RegExp(String.raw`(?<![\w$-])(?:(["'])host(?:name)?\1|host(?:name)?)\s*[:=](?![:=])\s*(["'\`])(${D3_PAIR_HOST})\2`, "gi");
+const D3_HOST_KEY_YAML = new RegExp(String.raw`(?<![\w$-])(?:(["'])host(?:name)?\1|host(?:name)?)\s*(?:[:=](?![:=])\s*(["'\`])(${D3_PAIR_HOST})\2|:(?!:)\s*(${D3_PAIR_HOST})(?=\s*(?:$|[,}\]])))`, "gi");
+const D3_PORT_KEY = /(?<![\w$-])(?:(["'])port\1|port)\s*[:=](?![:=])\s*(?:Number\(\s*)?(["'`]?)(\d{1,5})\2(?![\w.])/gi;
+const D3_PORT_KEY_YAML = /(?<![\w$-])(?:(["'])port\1|port)\s*[:=](?![:=])\s*(?:Number\(\s*)?(?:(["'`])(\d{1,5})\2(?![\w.])|(\d{1,5})(?=\s*(?:$|[,}\]])))/gi;
+const D3_YAML_NON_HOST = /^(?:null|true|false|yes|no|on|off)$/i;
+const D3_YAML_DOC = /^\s*(?:---|\.\.\.)(?:\s|$)/;
+const D3_TOML_SECTION = /^\s*(?:\[\[[^\]]+\]\]|\[[^\]]+\])\s*$/;
+const D3_SECTION_FILE = /\.(toml|conf|service|timer|socket|path)$/i;
 const D3_FILE_EXT = /\.(mdx?|txt|[mc]?[tj]s|[tj]sx|jsonc?|py|sh|bash|zsh|ya?ml|toml|sql|rs|go|rb|c|h|cc|hh|cpp|hpp|cxx|java|kts?|swift|cs|php|scala|lua|dart|vue|svelte|scss|xml|ini|cfg|properties|gradle|tf|proto|lock|log|html|css|service|timer|socket|path|conf|nft|env)$/i;
 // The inline form does not read `image:` tags, or anything after the authority of a URL.
 const d3Inline = (ln: string) => ln.replace(/(\bimage["']?\s*:\s*)["']?[^\s"',}]+/gi, "$1").replace(/((?<![\w.%~\]\/-])\/\/[^\s"'`\/?#]*)[\/?#][^\s"'`]*/g, "$1");
-// The host key's own object or mapping, four lines at most: from the bracket that opens it on this line to
-// the one that closes it, a blank line, a dedent or another host key.
-function d3Own(lines: string[], raw: string[], i: number, at: number): string {
-  let from = at;
-  for (let depth = 0; from > 0; from--) {
-    const c = lines[i][from - 1];
-    if (c === "}" || c === "]") depth++;
-    else if ((c === "{" || c === "[") && depth-- === 0) break;
-  }
-  let out = "", depth = 0;
-  for (let j = i; j < Math.min(i + 4, lines.length); j++) {
-    const ln = j === i ? lines[i].slice(from) : lines[j];
-    if (j > i && !raw[j].trim()) break;
-    if (j > i && ln.trim() && (ln.search(/\S/) < lines[i].search(/\S/) || D3_HOST_KEY.test(ln))) break;
-    for (let k = 0; k < ln.length; k++) {
-      if (ln[k] === "{" || ln[k] === "[") depth++;
-      else if ((ln[k] === "}" || ln[k] === "]") && depth-- === 0) return out + ln.slice(0, k);
-    }
-    out += ln + "\n";
-  }
-  return out;
+const yamlIndent = (ln: string) => /^(\s*)(?:-\s+)?/.exec(ln)![0].length;
+const D3_RECEIVER = /(?:^|[^\w$.])((?:[\w$]+(?:\[[^[\]]{0,64}\])*[?!]?\.)+)$/;
+function receiverOf(ln: string, start: number): string {
+  if (start === 0 || ln[start - 1] !== ".") return "";
+  const m = D3_RECEIVER.exec(ln.slice(Math.max(0, start - 128), start));
+  return m ? m[1].slice(0, -1) : "";
 }
-function endpoints(lines: string[], raw: string[]): { line: number; target: string }[] {
+// Replace interiors of strings (including multiline YAML strings, JS templates and backslash-newline
+// continuations, Python/TOML triple-quoted strings, and JS regex literals) with spaces while preserving
+// indices, and note which lines begin inside a continued string.
+function maskFile(lines: string[], file: string): { masked: string[]; inStrAtStart: Uint8Array } {
+  const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
+  const yaml = /\.ya?ml$/i.test(file);
+  const tripleQuote = /\.(py|toml)$/i.test(file);
+  const masked: string[] = new Array(lines.length);
+  const inStrAtStart = new Uint8Array(lines.length);
+  const stack: ("tpl" | number)[] = [];
+  let triple: string | null = null;
+  let q: string | null = null;
+  for (let li = 0; li < lines.length; li++) {
+    const raw = lines[li];
+    if (yaml && D3_YAML_DOC.test(raw)) q = null;
+    inStrAtStart[li] = q !== null || triple !== null || stack[stack.length - 1] === "tpl" ? 1 : 0;
+    const budget = { left: 32 * raw.length + 65536 };
+    let out = "", end = 0, cont = false;
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw[i], n = raw[i + 1], top = stack[stack.length - 1];
+      if (triple) {
+        if (c === "\\" && triple === '"""') { out += i + 1 < raw.length ? "  " : " "; i++; continue; }
+        if (raw.startsWith(triple, i)) { triple = null; out += "   "; i += 2; continue; }
+        out += " ";
+        continue;
+      }
+      if (q) {
+        if (c === "\\" && (!yaml || q === '"')) {
+          if (i === raw.length - 1 || (i === raw.length - 2 && n === "\r")) { cont = true; out += i + 1 < raw.length ? "  " : " "; i++; continue; }
+          out += "  "; i++; continue;
+        }
+        if (yaml && q === "'" && c === "'" && n === "'") { out += "  "; i++; continue; }
+        if (c === q) { q = null; out += c; end = i + 1; } else out += " ";
+        continue;
+      }
+      if (jsLike && top === "tpl") {
+        if (c === "\\") { out += i + 1 < raw.length ? "  " : " "; i++; continue; }
+        if (c === "`") { stack.pop(); out += c; end = i + 1; continue; }
+        if (c === "$" && n === "{") { stack.push(0); out += "${"; i++; end = i + 1; continue; }
+        out += " ";
+        continue;
+      }
+      if (tripleQuote && (c === '"' || c === "'") && n === c && raw[i + 2] === c) { triple = c + c + c; out += "   "; i += 2; continue; }
+      if ((c === '"' || c === "'") && (!yaml || end === 0 || /[:,\-[{]/.test(raw[end - 1]))) { q = c; out += c; end = i + 1; continue; }
+      if (jsLike && c === "`") { stack.push("tpl"); out += c; end = i + 1; continue; }
+      if (!jsLike && !yaml && c === "`") { q = c; out += c; end = i + 1; continue; }
+      if (jsLike && c === "/") {
+        const before = raw.slice(Math.max(0, end - 64), end);
+        if (BEFORE_REGEX.test(before) && !(before === "" && n === ">")) {
+          const e = regexEnd(raw, i, budget);
+          if (e > 0) { out += " ".repeat(e - i); i = e - 1; end = e; continue; }
+        }
+      }
+      if (jsLike && typeof top === "number") {
+        if (c === "{") stack[stack.length - 1] = top + 1;
+        else if (c === "}") { if (top === 0) stack.pop(); else stack[stack.length - 1] = top - 1; }
+      }
+      out += c;
+      if (c !== " " && c !== "\t") end = i + 1;
+    }
+    if (!yaml && !cont) q = null;
+    masked[li] = out;
+  }
+  return { masked, inStrAtStart };
+}
+function endpoints(lines: string[], raw: string[], file: string): { line: number; target: string }[] {
   const out: { line: number; target: string }[] = [];
   const seen = new Set<string>();                        // one site per target and line: D3 counts files
   const add = (line: number, host: string, port: number) => {
-    if (port < 10 || port > 65535 || D3_FILE_EXT.test(host) || (/^[\d.]+$/.test(host) && !(host.split(".").length === 4 && host.split(".").every((o) => Number(o) <= 255)))) return;
+    if (port < 1 || port > 65535 || D3_FILE_EXT.test(host)) return;
+    if (host.startsWith("[") && host.endsWith("]")) {
+      const inner = host.slice(1, -1);
+      if (!isIPv6(inner)) return;
+      host = new URL(`http://[${inner}]/`).hostname;
+    } else if (host.includes(":")) {
+      if (!isIPv6(host)) return;
+      host = new URL(`http://[${host}]/`).hostname;
+    } else if (/^[\d.]+$/.test(host) && !isIPv4(host)) return;
     const target = `${host.toLowerCase()}:${port}`;
     if (!seen.has(`${line} ${target}`)) { seen.add(`${line} ${target}`); out.push({ line, target }); }
   };
+  let hasHostWord = false;
   lines.forEach((ln, i) => {
-    for (const m of d3Inline(ln).matchAll(D3_INLINE)) add(i + 1, m[1], Number(m[2]));
-    const h = D3_HOST_KEY.exec(ln);
-    if (!h) return;
-    const p = D3_PORT_KEY.exec(d3Own(lines, raw, i, h.index));
-    if (p) add(i + 1, h[1], Number(p[1]));
+    if (ln.includes(":")) {
+      const clean = d3Inline(ln);
+      for (const m of clean.matchAll(D3_INLINE)) add(i + 1, m[1], Number(m[2]));
+      if (clean.includes("://")) for (const m of clean.matchAll(D3_SCHEME_SINGLE)) add(i + 1, m[1], Number(m[2]));
+    }
+    if (!hasHostWord && /host/i.test(ln)) hasHostWord = true;
   });
+  if (!hasHostWord) return out;
+
+  // Single forward pass with a scope stack: brackets push/pop frames; outside brackets, indentation
+  // pushes/pops frames and YAML `- ` starts a new one; `---` and TOML sections reset the stack.
+  const yaml = /\.ya?ml$/i.test(file);
+  const sectionFile = D3_SECTION_FILE.test(file);
+  const hostRe = yaml ? D3_HOST_KEY_YAML : D3_HOST_KEY;
+  const portRe = yaml ? D3_PORT_KEY_YAML : D3_PORT_KEY;
+  const { masked, inStrAtStart } = maskFile(lines, file);
+  type Slot = { host?: { line: number; host: string }; port?: { line: number; port: number } };
+  type Frame = { kind: "brace" | "indent"; indent: number; slots: Map<string, Slot> };
+  const newFrame = (kind: Frame["kind"], indent: number): Frame => ({ kind, indent, slots: new Map() });
+  const stack: Frame[] = [newFrame("indent", -1)];
+  let braceCount = 0;
+  const top = () => stack[stack.length - 1];
+  const flushSlot = (s: Slot) => {
+    if (s.host && s.port && Math.abs(s.host.line - s.port.line) <= 3) add(s.host.line, s.host.host, s.port.port);
+    s.host = undefined;
+    s.port = undefined;
+  };
+  const flushFrame = (f: Frame) => { for (const s of f.slots.values()) flushSlot(s); };
+  const popFrame = () => {
+    if (stack.length <= 1) return;
+    const f = stack.pop()!;
+    if (f.kind === "brace") braceCount--;
+    flushFrame(f);
+  };
+  const resetStack = () => { while (stack.length > 1) popFrame(); flushFrame(stack[0]); stack[0].slots.clear(); };
+  const slotOf = (owner: string): Slot => {
+    const slots = top().slots;
+    let s = slots.get(owner);
+    if (!s) slots.set(owner, (s = {}));
+    return s;
+  };
+  const onHost = (owner: string, line: number, host: string) => {
+    const s = slotOf(owner);
+    if (s.host) flushSlot(s);
+    s.host = { line, host };
+  };
+  const onPort = (owner: string, line: number, port: number) => {
+    const s = slotOf(owner);
+    if (s.host) {
+      if (line - s.host.line <= 3) { add(s.host.line, s.host.host, port); s.host = undefined; s.port = undefined; return; }
+      flushSlot(s);
+    }
+    s.port = { line, port };
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i], msk = masked[i];
+    if (!raw[i].trim()) { if (!yaml && braceCount === 0) resetStack(); continue; }
+    if ((yaml && D3_YAML_DOC.test(ln)) || (sectionFile && D3_TOML_SECTION.test(msk))) { resetStack(); continue; }
+    if (!ln.trim()) continue;
+    if (braceCount === 0 && !inStrAtStart[i]) {
+      const rawInd = ln.search(/\S/);
+      if (yaml) {
+        const isDash = /^\s*-(?:\s+|$)/.test(ln);
+        const keyInd = isDash ? yamlIndent(ln) : rawInd;
+        while (stack.length > 1 && top().indent > rawInd) popFrame();
+        if (isDash) stack.push(newFrame("indent", keyInd));
+        else if (top().indent < keyInd) stack.push(newFrame("indent", keyInd));
+      } else {
+        while (stack.length > 1 && top().indent > rawInd) popFrame();
+        if (top().indent < rawInd) stack.push(newFrame("indent", rawInd));
+      }
+    }
+    const hosts: { start: number; end: number; host: string; owner: string; unquoted: boolean }[] = [];
+    if (/host/i.test(ln)) for (const hm of ln.matchAll(hostRe)) {
+      if (hm[4] && D3_YAML_NON_HOST.test(hm[4])) continue;
+      const op = hm.index + hm[0].search(/[:=]/);
+      if (msk[op] !== ":" && msk[op] !== "=") continue;
+      hosts.push({ start: hm.index, end: hm.index + hm[0].length, host: hm[3] ?? hm[4], owner: yaml ? "" : receiverOf(ln, hm.index), unquoted: hm[4] !== undefined });
+    }
+    const ports: { start: number; end: number; port: number; owner: string; unquoted: boolean }[] = [];
+    if (/port/i.test(ln)) for (const pm of ln.matchAll(portRe)) {
+      const port = Number(pm[3] ?? pm[4]);
+      if (port < 1 || port > 65535) continue;
+      const op = pm.index + pm[0].search(/[:=]/);
+      if (msk[op] !== ":" && msk[op] !== "=") continue;
+      ports.push({ start: pm.index, end: pm.index + pm[0].length, port, owner: yaml ? "" : receiverOf(ln, pm.index), unquoted: pm[4] !== undefined });
+    }
+    const lineEnd = ln.trimEnd().length;
+    for (let k = 0, hi = 0, pi = 0; k < msk.length; k++) {
+      if (hi < hosts.length && hosts[hi].start === k) {
+        const h = hosts[hi++];
+        if (!yaml || braceCount > 0 || !h.unquoted || h.end >= lineEnd) onHost(h.owner, i + 1, h.host);
+      }
+      if (pi < ports.length && ports[pi].start === k) {
+        const p = ports[pi++];
+        if (!yaml || braceCount > 0 || !p.unquoted || p.end >= lineEnd) onPort(p.owner, i + 1, p.port);
+      }
+      const c = msk[k];
+      if (c === "{" || c === "[" || c === "(") { stack.push(newFrame("brace", -1)); braceCount++; }
+      else if ((c === "}" || c === "]" || c === ")") && braceCount > 0) popFrame();
+    }
+  }
+  resetStack();
   return out;
 }
 
@@ -531,7 +699,7 @@ export function check(repo: string, opts: { extraDirectives?: string; hosts?: st
     const lines = stripComments(f, text);
     const envFormat = isEnvFormat(f, d);
     for (const h of warnHits(f, text, d, rules)) hits.push(h);  // never push(...many): it overflows the stack
-    if (!envFormat && !isHome(f) && !d.registries.has(f)) for (const e of endpoints(lines, rawLines)) {
+    if (!envFormat && !isHome(f) && !d.registries.has(f)) for (const e of endpoints(lines, rawLines, f)) {
       const a = targets.get(e.target) ?? []; a.push({ file: f, line: e.line, raw: rawLines[e.line - 1] ?? "" }); targets.set(e.target, a);
     }
     const isShell = /\.(sh|bash|zsh)$|(^|\/)(bin|host|ops|scripts?)\/[^/.]+$|\.service$|\.timer$/.test(f) || envFormat;

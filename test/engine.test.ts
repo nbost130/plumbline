@@ -980,6 +980,138 @@ describe("D3 repeated endpoints", () => {
   test("D3 reads only the authority of a URL that starts with //", () => {
     expect(found('v("//cdn.example:443/x", "//web.example/payload/artifact.example:4400");\n')).toEqual(["cdn.example:443"]);
   });
+  const foundYaml = (text: string) => [...new Set(lits(d3(repo({ "deploy/a.yaml": text, "deploy/b.yml": text, "deploy/c.yaml": text }))))].sort();
+  test("D3 flags scheme URLs with a single-label host, while skipping bare single-label tokens and passwords", () => {
+    expect(found([
+      'const a = "postgres://db:5432/app";',
+      'const b = "redis://user:12345@cache:6379/0";',
+      'const c = "postgres://1234:5432/app";',
+      'const d = "bare:5432 retry:10";',
+    ].join("\n") + "\n")).toEqual(["cache:6379", "db:5432"]);
+  });
+  test("D3 flags bracketed IPv6 with a port and ignores invalid bracketed tokens", () => {
+    expect(found([
+      'const a = "[2001:db8::1]:8443";',
+      'const b = "https://[2001:DB8::2]:8443/api/[2001:db8::9]:9999";',
+      'const c = "[::ffff:192.0.2.1]:443";',
+      'const bad = "[0:10]:80 [2001::db8::1]:80 [1.2.3.4]:80 arr[2001:db8::3]:8443";',
+    ].join("\n") + "\n")).toEqual(["[2001:db8::1]:8443", "[2001:db8::2]:8443", "[::ffff:c000:201]:443"]);
+    // Expanded and compressed IPv6 spellings and pair forms unify to one canonical target.
+    const mixed = repo({
+      "src/a.ts": 'const u = "https://[2001:0db8:0000:0000:0000:0000:0000:0001]:8443/api";\n',
+      "src/b.ts": 'connect({ host: "2001:DB8::1", port: 8443 });\n',
+      "src/c.ts": 'connect({ host: "[2001:db8::1]", port: 8443 });\n',
+    });
+    expect([...new Set(lits(d3(mixed)))]).toEqual(["[2001:db8::1]:8443"]);
+  });
+  test("D3 flags ports under 10 (1..9), preserves leading-zero ports and sentence periods, and rejects port 0 or fractional ports", () => {
+    expect(found([
+      'const a = "tcp://echo.example:7";',
+      'const b = "postgres://db:9/app";',
+      'const c = "[2001:db8::1]:7";',
+      'const d = { host: "pair.example", port: 7 };',
+      'const lz = "postgres://lz.example:05432/app";',
+      'const lzPair = { host: "lzp.example", port: "05432" };',
+      'log("listening on sent.example:5432.");',
+      'log("see postgres://sentdb:5432.");',
+      'const bad = "zero.example:0 https://db:7.5/app https://frac.example:7.5/app";',
+      'const bad2 = { host: "zero.example", port: 0 };',
+    ].join("\n") + "\n")).toEqual(["[2001:db8::1]:7", "db:9", "echo.example:7", "lz.example:5432", "lzp.example:5432", "pair.example:7", "sent.example:5432", "sentdb:5432"]);
+  });
+  test("D3 flags unquoted YAML host/port pairs without flagging unquoted code identifiers", () => {
+    const yml = [
+      "db:\n  host: db.example\n  port: 5432",
+      "cache:\n  host: redis\n  port: 6379",
+      "flow: { host: flow.example, port: 8080 }",
+      "multilineFlow: {\n    host: mflow.example,\n  port: 8443\n}",
+      "zeroIndentSeq:\n  host: zseq.example\n  labels:\n  - prod\n  port: 5432",
+      "items:\n  - host: item.example\n    port: 7000",
+      "skip:\n  host: null\n  port: 5432",
+      "skip2:\n  host: true\n  port: 5432",
+      "trailingHost:\n  host: trailing.example extra\n  port: 5432",
+      "trailingPort:\n  host: tport.example\n  port: 5432 extra",
+      "commaHost:\n  host: comma-h.example, extra\n  port: 5432",
+      "commaPort:\n  host: comma-p.example\n  port: 5432, extra",
+      "blankYaml:\n  port: 5432\n\n  host: blank-yaml.example",
+      "nested:\n  host: nested.example\n  metrics:\n    port: 9000\n  port: 5432",
+      "sep:\n  - host: first.example\n  - port: 5432",
+      "port: 5432\n---\nhost: across-doc.example",
+      'multilineStr: {\n  host: mstr.example,\n  note: "hello\n    port: 9000",\n  port: 5432\n}',
+      'multilineBrace: {\n  host: mbrace.example,\n  note: "hello\n    } world",\n  port: 5432\n}',
+    ].join("\n\n") + "\n";
+    expect(foundYaml(yml)).toEqual([
+      "blank-yaml.example:5432", "db.example:5432", "flow.example:8080", "item.example:7000", "mbrace.example:5432",
+      "mflow.example:8443", "mstr.example:5432", "nested.example:5432", "redis:6379", "zseq.example:5432",
+    ]);
+    // Unquoted identifiers in TS/JS are variable reads, never host literals.
+    expect(found("connect({ host: cfg.host, port: 5432 });\nconnect({ host: dbHost, port: 5432 });\n")).toEqual([]);
+  });
+  test("D3 flags quoted host and port keys", () => {
+    expect(found([
+      'const a = { "host": "json.example", "port": 5432 };',
+      "const b = {\n  'hostname': 'single.example',\n  'port': '8443',\n};",
+      'const c = {\n  "port": Number("6379"),\n  "host": "rev.example",\n};',
+    ].join("\n") + "\n")).toEqual(["json.example:5432", "rev.example:6379", "single.example:8443"]);
+    expect(foundYaml('"host": db.example\n"port": 5432\n')).toEqual(["db.example:5432"]);
+  });
+  test("D3 flags pairs where port comes before host, without borrowing across boundaries", () => {
+    const ts = [
+      'connect({\n  port: 5432,\n  host: "multi.example",\n});',
+      'connect({\n  host: "blank-in-obj.example",\n\n  port: 5432,\n});',
+      'const x = { port: 8443,\n  host: "open.example" };',
+      'a.port = 5432;\nb.host = "other-owner.example";',
+      'c.port = 5432;\nc.host = "same-owner.example";',
+      'clients[0].port = 5432;\nclients[1].host = "indexed-other.example";',
+      'clients[2].port = 5432;\nclients[2].host = "indexed-same.example";',
+      'const prev = { port: 5432 };\nconst cur = {\n  host: "prev.example",\n};',
+      'const arr = [\n  { port: 5432 },\n  { host: "arr.example" },\n];',
+      'port: 5432\n\nhost: "blank.example"',
+      'd:\n  port: 5432\ne:\n  host: "dedent.example"',
+      'port = 5432\nhost = "first.example"\nhost = "second.example"',
+      'host = "owned.example"\nport = 6379\nhost = "lone.example"',
+    ].join("\n\n") + "\n";
+    expect(found(ts)).toEqual([
+      "blank-in-obj.example:5432", "first.example:5432", "indexed-same.example:5432",
+      "multi.example:5432", "open.example:8443", "owned.example:6379", "same-owner.example:5432",
+    ]);
+    const yml = [
+      "db:\n  port: 5432\n  host: rev.example",
+      "items:\n  - port: 7000\n    host: item.example",
+      "sep:\n  - port: 5432\n  - host: other.example",
+      "nested:\n  metrics:\n    port: 9000\n  host: no-borrow.example",
+    ].join("\n\n") + "\n";
+    expect(foundYaml(yml)).toEqual(["item.example:7000", "rev.example:5432"]);
+    const toml = [
+      "[a]\nport = 5432\n[b]\nhost = \"cross.example\"",
+      "[[backend]]\nport = 5432\n[[backend]]\nhost = \"array-cross.example\"",
+      "[d]\nport = 5432\n[\"x]\"]\nhost = \"quoted-bracket.example\"",
+      "[c]\nport = 5432\nhost = \"same.example\"",
+    ].join("\n\n") + "\n";
+    expect([...new Set(lits(d3(repo({ "a.toml": toml, "b.toml": toml, "c.toml": toml }))))]).toEqual(["same.example:5432"]);
+  });
+  test("D3 ignores nested ports, string interiors and template/multiline braces, and reports multiple objects on one line", () => {
+    expect(found([
+      'const a = { host: "pool.example", metrics: { port: 9000 }, port: 5432 };',
+      'const b = { host: "inner-only.example", metrics: { port: 9000 } };',
+      'const c = { metrics: { port: 9000 }, host: "inner-before.example" };',
+      'const d = [{ host: "one.example", port: 5432 }, { port: 6379, host: "two.example" }];',
+      'const e = { host: "brace.example", note: "}", port: 5432 };',
+      'const f = { host: "in-str.example", note: \'"port": 5432\' };',
+      'const g = {\n  host: "tpl.example",\n  note: `hello\n} world`,\n  port: 5432,\n};',
+      'const h = {\n  host: "cont.example",\n  note: "hello \\\n} world",\n  port: 5432,\n};',
+    ].join("\n") + "\n")).toEqual(["brace.example:5432", "cont.example:5432", "one.example:5432", "pool.example:5432", "tpl.example:5432", "two.example:6379"]);
+  });
+  test("D3 scans scheme-like, object-dense and deeply nested long lines in near-linear time", () => {
+    const schemeNoise = `const s = "${"a+".repeat(40_000)}"; const u = "postgres://db:5432/app";\n`;
+    const objs = `const list = [${Array.from({ length: 5000 }, (_, i) => `{ host: "h${i}.example", port: 5432 }`).join(", ")}];\n`;
+    const revObjs = `const list = [${Array.from({ length: 5000 }, (_, i) => `{ port: 5432, host: "r${i}.example" }`).join(", ")}];\n`;
+    const nested = `const n = ${'{host:"db.example",child:'.repeat(8000)}null${"}".repeat(8000)};\n`;
+    const nestedTwoLines = `const n = ${'{host:"db.example",child:'.repeat(8000)}null\n${"}".repeat(8000)};\n`;
+    const dir = repo({ "src/a.ts": schemeNoise, "src/b.ts": objs, "src/c.ts": revObjs, "src/d.ts": nested, "src/e.ts": nestedTwoLines });
+    const start = performance.now();
+    expect(d3(dir)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1500);
+  });
 });
 
 test("a postfix ! set off by whitespace still divides", () => {
