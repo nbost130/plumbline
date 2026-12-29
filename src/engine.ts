@@ -174,8 +174,9 @@ export type LineRule = { rule: string; re: RegExp; keep?: (literal: string) => b
 const validIp = (ip: string) => ip.split(".").every((o) => Number(o) <= 255) && !GENERIC_IPS.has(ip);
 export function lineRules(hosts: string[]): LineRule[] {
   const hostAlt = hosts.map(esc).join("|");
-  // A configured host as a whole token: after user@ or //, or as the target of ssh/mosh.
-  const fleet = hostAlt ? `|(?:(?<=@)|(?<=\\/\\/)|(?<=\\b(?:ssh|mosh)\\s+(?:-[A-Za-z]+\\s+)*))(?:${hostAlt})(?:\\.local)?(?![\\w-])(?!\\.ts\\b)` : "";
+  // A configured host as a whole token: after user@ or //, or as the target of ssh/mosh. As in H2's URL
+  // authority form, the `//` must not follow a host, port or path, where it is only a doubled slash.
+  const fleet = hostAlt ? `|(?:(?<=@)|(?<=(?<![\\w.%~\\]\\/-])\\/\\/)|(?<=\\b(?:ssh|mosh)\\s+(?:-[A-Za-z]+\\s+)*))(?:${hostAlt})(?:\\.local)?(?![\\w-])(?!\\.ts\\b)` : "";
   return [
     // The directory is case-sensitive (/Users, /home): lowercase /users/me is an API route, not a home.
     // The name after it is any case, and the placeholder names are matched without regard to case.

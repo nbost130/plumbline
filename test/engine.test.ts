@@ -68,6 +68,14 @@ describe("H3 fleet hosts", () => {
     expect(added("src/a.ts", 'run("deploy@skyforge-staging")')).toEqual([]);
     expect(checkAdded("src/a.ts", 'run("deploy@skyforge")', { hosts: [] })).toEqual([]);
   });
+  test("a configured host after a doubled slash in a URL path passes; as the authority it is still a hit", () => {
+    expect(added("src/a.ts", 'fetch("https://example.com//skyforge")')).toEqual([]);
+    expect(added("src/a.ts", 'fetch("https://example.com:8443//skyforge/x")')).toEqual([]);
+    expect(added("src/a.ts", 'fetch("https://example.com/a//skyforge")')).toEqual([]);
+    expect(rules(added("src/a.ts", 'fetch("https://skyforge/x")'))).toEqual(["H3-fleet-host"]);
+    expect(rules(added("src/a.ts", 'fetch("https://skyforge.local:8080/x")'))).toEqual(["H3-fleet-host"]);
+    expect(rules(added("src/a.ts", 'const u = "//skyforge/x";'))).toEqual(["H3-fleet-host"]);
+  });
 });
 
 describe("what is not checked", () => {
