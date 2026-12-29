@@ -1012,9 +1012,25 @@ describe("#5 regex vs division", () => {
     expect(lits(added("src/a.ts", `const ok = /${long}[//]/.test(s); fetch("http://10.20.0.69");`))).toEqual(["10.20.0.69"]);
     expect(lits(added("src/a.ts", "const t = `${ /" + long + "[//]/.test(s) } http://10.20.0.69`;"))).toEqual(["10.20.0.69"]);
   });
-  test("expression context carries across a line break: an operand at the end of a line makes the next / a division", () => {
-    expect(lits(added("src/a.ts", 'const r = total\n  / 2 + "a/ b" + "http://10.20.0.70";'))).toEqual(["10.20.0.70"]);
-    expect(lits(added("src/a.ts", 'const r = f(x)\n  / 2 + "a/ b" + "http://10.20.0.70";'))).toEqual(["10.20.0.70"]);
+  test("a / that starts a line opens a regex whatever ended the line before: ASI, CRLF and JSX text cannot hide a host", () => {
+    const R = '/[//]/.test(s); fetch("https://10.20.0.66");';
+    for (const [f, t] of [
+      ["src/a.ts", "while (ok) {\nif (stop) break\n" + R + "\n}"], ["src/a.ts", 'import "./setup.js"\n' + R],
+      ["src/a.ts", "type T = string\n" + R], ["src/a.ts", "export default\n" + R], ["src/a.ts", "const b = 1 /\n" + R],
+      ["src/a.ts", "if (ok)\r\n" + R], ["src/a.ts", "x();\r\n\r\n" + R],
+      ["src/a.tsx", "if (<span>(</span>)\n" + R], ["src/a.tsx", "if (<span>)</span>)\n" + R],
+    ]) expect([t, lits(added(f, t))]).toEqual([t, ["10.20.0.66"]]);
+  });
+  test("a keyword used as a property name is not a control statement, so its ) still divides", () => {
+    for (const t of [
+      'const v = obj. if(1) / 2 + "a/ b // /home/alice";', 'const v = obj./* c */if(1) / 2 + "a/ b // /home/alice";',
+      'const v = obj?.if(1) / 2 + "a/ b // /home/alice";', 'const v = πif(1) / 2 + "a/ b // /home/alice";',
+      'const v = this.#if(1) / 2 + "a/ b // /home/alice";', 'const v = `${obj. if(1) / 2 + "a/ b // /home/alice"}`;',
+    ]) expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["/home/alice"]]);
+  });
+  test("a regex walk cut off by the line budget keeps the rest of the line instead of guessing", () => {
+    const t = 'obj. else / "["; '.repeat(64) + "const ok = /" + "a".repeat(10_000) + String.raw`\/\//.test(s); fetch("https://10.20.0.66");`;
+    expect(lits(added("src/a.ts", t))).toEqual(["10.20.0.66"]);
   });
   test("a line that starts a statement still opens a regex: after }, ;, an operator, a control ) or nothing", () => {
     for (const t of [
@@ -1047,7 +1063,18 @@ describe("#5 H2 URL authority", () => {
       'const u = "https://a.com/?next=https://u@10.20.0.66/24";',
       'const u = "//10.20.0.66/24";',
       'run("ssh deploy@10.20.0.66")',
+      "const u = `https://${user??fallback}@10.20.0.66/24`;",
+      'const u = "file://10.20.0.66/24";',
     ]) expect([t, lits(added("src/a.ts", t))]).toEqual([t, ["10.20.0.66"]]);
+  });
+  test("file: takes no extra slashes, so file:///IP is a path", () => {
+    expect(added("src/a.ts", 'const u = "file:///10.20.0.66/24";')).toEqual([]);
+  });
+  test("many //IP candidates in one long URL are checked in linear time", () => {
+    const t = 'const u = "https://public.example' + "/x//10.20.0.66/24".repeat(8000) + '";';
+    const start = performance.now();
+    expect(added("src/a.ts", t)).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 });
 

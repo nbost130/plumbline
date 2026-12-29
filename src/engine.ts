@@ -120,15 +120,18 @@ export const GENERIC_IPS = new Set(["10.0.0.1", "172.16.0.1", "192.168.1.1", "19
 // A `/` opens a regex literal only where an operand is expected; elsewhere it divides or closes a JSX
 // tag, and after TypeScript's postfix `!`, spaced or not: a `!` is a prefix only if no value precedes it. The closing `/` may not be followed by `/`, `*`, a quote or a
 // non-flag letter, so a division misread never eats into a comment or a string. The `)` of `if`, `while`,
-// `for` or `with` ends a condition, so a `/` after it opens a regex. On a line with no code before the `/`,
-// the previous line's last token decides: an operand there makes it a division (JavaScript inserts no
-// semicolon before a `/`), and a `}`, an operator, a control `)` or nothing makes it a regex.
+// `for` or `with` ends a condition, so a `/` after it opens a regex; the keyword must be whole and not a
+// property name (`obj.if(1) / 2` divides). A `/` that starts a line opens a regex: after a line break the
+// previous token cannot tell (`break`, `import "x"`, `type T = string` end a statement with no `;`), and
+// misreading a regex as a division is what hides a host.
 const BEFORE_REGEX = /(?:^|[(,=:[&|?{;*%^~]|!(?<![\w$\u0080-\uffff)\]!}"'`]\s*!)(?:\s*!)*|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do)\s+!(?:\s*!)*|=>|(?<!\+)\+|(?<!-)-|(?<![.\w$])(?:return|typeof|case|throw|delete|void|in|of|new|instanceof|yield|await|else|do))$/;
-const CONTROL_OPEN = /(?<![.\w$])(?:if|while|for|with|for\s+await)\s*$/;
+// Read against the code just before the `(`, with block comments blanked, so `obj./* c */if` is still a property.
+const CONTROL_OPEN = /(?<![\w$#\u0080-\uffff])(?<!\.\s*)(?:if|while|for|with|for\s+await)\s*$/;
 // Past the end of the regex literal that opens at raw[i], flags included, or -1 when none closes on the
 // line. One pass with no length cap: an escape skips a character, and a class `[...]` may hold a `/`.
 // Each walk spends what it reads from the line's budget; once that is gone a walk stops at 2,000
-// characters, so a pathological line (many unclosed `[`) stays linear.
+// characters, so a pathological line (many unclosed `[`) stays linear. A walk cut off there returns -2:
+// it is unknown whether a regex is open, so the caller keeps the rest of the line rather than guess.
 function regexEnd(raw: string, i: number, budget: { left: number }): number {
   if (raw[i + 1] === "*" || raw[i + 1] === "/") return -1;
   const stop = budget.left > 0 ? raw.length : Math.min(raw.length, i + 2000);
@@ -141,7 +144,8 @@ function regexEnd(raw: string, i: number, budget: { left: number }): number {
     else if (c === "/") break;
   }
   budget.left -= j - i;
-  if (j >= stop || raw[j + 1] === "*" || raw[j + 1] === "/") return -1;
+  if (j >= stop) return stop < raw.length ? -2 : -1;
+  if (raw[j + 1] === "*" || raw[j + 1] === "/") return -1;
   let k = j + 1;
   while (k < raw.length && "dgimsuvy".includes(raw[k])) k++;
   return k < raw.length && /[\w$"'`]/.test(raw[k]) ? -1 : k;
@@ -154,9 +158,9 @@ export function stripComments(file: string, text: string): string[] {
   // line break: "tpl" is template text, a number is an open `${` with that many unclosed braces.
   const stack: ("tpl" | number)[] = [];
   // Open parentheses (true for a control statement's condition), and whether the last `)` closed one.
-  // Both survive the line break, as does `tail`: the last code token of the lines before.
+  // Both survive the line break, for a condition that spans lines.
   const parens: boolean[] = [];
-  let controlClose = false, tail = "";
+  let controlClose = false;
   for (const raw of text.split("\n")) {
     let line = "";
     const budget = { left: 32 * raw.length + 65536 };
@@ -180,15 +184,14 @@ export function stripComments(file: string, text: string): string[] {
         if (c === "/" && n === "/") break;
         if (c === "/" && n === "*") { inBlock = true; i++; continue; }
         if (c === "/") {
-          const before = end > 0 ? raw.slice(Math.max(0, end - 64), end) : tail; // never reread `line`: that is quadratic
-          const opens = end === 0 && (n === ">" || tail === "" || tail.endsWith("}")) ? n !== ">"
-            : BEFORE_REGEX.test(before) || (before.endsWith(")") && controlClose);
-          if (opens) {
+          const before = raw.slice(Math.max(0, end - 64), end); // never reread `line`: that is quadratic
+          if ((BEFORE_REGEX.test(before) && !(before === "" && n === ">")) || (before.endsWith(")") && controlClose)) {
             const e = regexEnd(raw, i, budget);
+            if (e === -2) { line += raw.slice(i); end = raw.length; break; }
             if (e > 0) { line += raw.slice(i, e); i = e - 1; end = e; continue; }
           }
         }
-        if (c === "(") parens.push(CONTROL_OPEN.test(end > 0 ? raw.slice(Math.max(0, end - 16), end) : tail));
+        if (c === "(") parens.push(CONTROL_OPEN.test(raw.slice(Math.max(0, end - 48), end).replace(/\/\*.*?\*\//g, " ").replace(/^.*?\*\//, " ")));
         else if (c === ")") controlClose = parens.pop() ?? false;
         if (typeof top === "number") {
           if (c === "{") stack[stack.length - 1] = top + 1;
@@ -199,7 +202,6 @@ export function stripComments(file: string, text: string): string[] {
       line += c;
       if (c !== " " && c !== "\t") end = i + 1;
     }
-    if (end > 0) tail = raw.slice(Math.max(0, end - 64), end);
     out.push(line);
   }
   return out;
@@ -208,23 +210,29 @@ export function stripComments(file: string, text: string): string[] {
 // ── Rules on one line of code ─────────────────────────────────────────────────────────────────────
 export type LineRule = { rule: string; re: RegExp; keep?: (literal: string, line: string, at: number) => boolean };
 const validIp = (ip: string) => ip.split(".").every((o) => Number(o) <= 255) && !GENERIC_IPS.has(ip);
-const SCHEME = /[a-z][a-z0-9+.-]*:\/\//gi;
-const SPECIAL_SCHEME = /^(?:https?|wss?|ftp|file):/i;
+const URL_SPAN = 2048;
 // Whether the host at `at`, just after `//` or `@`, is a URL's authority host. When a scheme comes earlier
-// in the same token, the last one decides: a special scheme skips extra slashes, the authority ends at
-// the first `/`, `?` or `#`, and the host follows any `user@`. With no scheme, an `@` is a user@host and a
-// `//` must not follow a host, port or path character, where it is only a doubled slash.
+// in the same token, the nearest one decides: a special scheme other than file: skips extra slashes, the
+// authority ends at the first `/`, `?` or `#` outside a `${...}`, and the host follows any `user@`. With no
+// scheme, an `@` is a user@host and a `//` must not follow a host, port or path character, where it is
+// only a doubled slash. Every walk stays within URL_SPAN of `at`, so many candidates on one long line
+// cost linear time; past it the no-scheme rule decides.
 function atAuthority(line: string, at: number): boolean {
-  let s = at;
-  while (s > 0 && !/[\s"'`<>]/.test(line[s - 1])) s--;
-  let last: RegExpMatchArray | undefined;
-  for (const m of line.slice(s, at).matchAll(SCHEME)) last = m;
-  if (!last) return line[at - 1] === "@" || !/[\w.%~\]\/-]/.test(line[at - 3] ?? "");
-  const special = SPECIAL_SCHEME.test(last[0]);
-  let i = s + (last.index ?? 0) + last[0].length;
-  if (special) while (line[i] === "/" || line[i] === "\\") i++;
-  let j = i;
-  while (j < line.length && !/[/?#\s"'`<>]/.test(line[j]) && !(special && line[j] === "\\")) j++;
+  const plain = () => line[at - 1] === "@" || !/[\w.%~\]\/-]/.test(line[at - 3] ?? "");
+  const from = Math.max(0, at - URL_SPAN), window = line.slice(from, at), sep = window.lastIndexOf("://");
+  if (sep < 0 || /[\s"'`<>]/.test(window.slice(sep))) return plain();
+  let s = sep;
+  while (s > 0 && /[a-z0-9+.-]/i.test(window[s - 1])) s--;
+  const scheme = window.slice(s, sep).replace(/^[^a-z]+/i, "");
+  if (!scheme) return plain();
+  const special = /^(?:https?|wss?|ftp|file)$/i.test(scheme);
+  let i = from + sep + 3, j: number;
+  if (special && !/^file$/i.test(scheme)) while (line[i] === "/" || line[i] === "\\") i++;
+  for (j = i; j < line.length && j - i < URL_SPAN; j++) {
+    if (line[j] === "$" && line[j + 1] === "{") { const k = line.slice(j, i + URL_SPAN).indexOf("}"); if (k < 0) { j = i + URL_SPAN; break; } j += k; continue; }
+    if (/[/?#\s"'`<>]/.test(line[j]) || (special && line[j] === "\\")) break;
+  }
+  if (j - i >= URL_SPAN) return plain();
   const user = line.slice(i, j).lastIndexOf("@");
   return at === (user < 0 ? i : i + user + 1);
 }
