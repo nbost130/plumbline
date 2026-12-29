@@ -396,53 +396,28 @@ const D3_FILE_EXT = /\.(mdx?|txt|[mc]?[tj]s|[tj]sx|jsonc?|py|sh|bash|zsh|ya?ml|t
 // The inline form does not read `image:` tags, or anything after the authority of a URL.
 const d3Inline = (ln: string) => ln.replace(/(\bimage["']?\s*:\s*)["']?[^\s"',}]+/gi, "$1").replace(/((?<![\w.%~\]\/-])\/\/[^\s"'`\/?#]*)[\/?#][^\s"'`]*/g, "$1");
 const yamlIndent = (ln: string) => /^(\s*)(?:-\s+)?/.exec(ln)![0].length;
-const yamlDash = (ln: string) => /^\s*-\s+/.test(ln);
+const D3_RECEIVER = /(?:^|[^\w$.])((?:[\w$]+(?:\[[^[\]]{0,64}\])*[?!]?\.)+)$/;
 function receiverOf(ln: string, start: number): string {
   if (start === 0 || ln[start - 1] !== ".") return "";
-  let i = start - 1;
-  while (i > 0 && /[\w$.]/.test(ln[i - 1])) i--;
-  return ln.slice(i, start - 1).replace(/^\.+|\.+$/g, "");
-}
-type D3LineInfo = {
-  hosts: { start: number; end: number; host: string; owner: string }[];
-  ports: { start: number; port: number; owner: string }[];
-  pair: Int32Array;
-};
-function lowerBound(arr: { start: number }[], target: number): number {
-  let lo = 0, hi = arr.length;
-  while (lo < hi) { const mid = (lo + hi) >>> 1; if (arr[mid].start < target) lo = mid + 1; else hi = mid; }
-  return lo;
-}
-function buildPairOf(msk: string): Int32Array {
-  const pair = new Int32Array(msk.length).fill(-1);
-  const stack: number[] = [];
-  for (let k = 0; k < msk.length; k++) {
-    const c = msk[k];
-    if (c === "{" || c === "[" || c === "(") stack.push(k);
-    else if (c === "}" || c === "]" || c === ")") {
-      const open = stack.pop();
-      if (open !== undefined) { pair[open] = k; pair[k] = open; }
-    }
-  }
-  return pair;
+  const m = D3_RECEIVER.exec(ln.slice(Math.max(0, start - 128), start));
+  return m ? m[1].slice(0, -1) : "";
 }
 // Replace interiors of strings (including multiline YAML strings, JS templates and backslash-newline
 // continuations, Python/TOML triple-quoted strings, and JS regex literals) with spaces while preserving
-// indices, and record open bracket depth at the start of each line.
-function maskFile(lines: string[], file: string): { masked: string[]; depthAtStart: Int32Array } {
+// indices, and note which lines begin inside a continued string.
+function maskFile(lines: string[], file: string): { masked: string[]; inStrAtStart: Uint8Array } {
   const jsLike = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/i.test(file);
   const yaml = /\.ya?ml$/i.test(file);
   const tripleQuote = /\.(py|toml)$/i.test(file);
   const masked: string[] = new Array(lines.length);
-  const depthAtStart = new Int32Array(lines.length);
+  const inStrAtStart = new Uint8Array(lines.length);
   const stack: ("tpl" | number)[] = [];
   let triple: string | null = null;
   let q: string | null = null;
-  let openDepth = 0;
   for (let li = 0; li < lines.length; li++) {
-    depthAtStart[li] = openDepth;
     const raw = lines[li];
     if (yaml && D3_YAML_DOC.test(raw)) q = null;
+    inStrAtStart[li] = q !== null || triple !== null || stack[stack.length - 1] === "tpl" ? 1 : 0;
     let out = "", end = 0, cont = false;
     for (let i = 0; i < raw.length; i++) {
       const c = raw[i], n = raw[i + 1], top = stack[stack.length - 1];
@@ -464,7 +439,7 @@ function maskFile(lines: string[], file: string): { masked: string[]; depthAtSta
       if (jsLike && top === "tpl") {
         if (c === "\\") { out += i + 1 < raw.length ? "  " : " "; i++; continue; }
         if (c === "`") { stack.pop(); out += c; end = i + 1; continue; }
-        if (c === "$" && n === "{") { stack.push(0); openDepth++; out += "${"; i++; end = i + 1; continue; }
+        if (c === "$" && n === "{") { stack.push(0); out += "${"; i++; end = i + 1; continue; }
         out += " ";
         continue;
       }
@@ -481,129 +456,13 @@ function maskFile(lines: string[], file: string): { masked: string[]; depthAtSta
         if (c === "{") stack[stack.length - 1] = top + 1;
         else if (c === "}") { if (top === 0) stack.pop(); else stack[stack.length - 1] = top - 1; }
       }
-      if (c === "{" || c === "[" || c === "(") openDepth++;
-      else if ((c === "}" || c === "]" || c === ")") && openDepth > 0) openDepth--;
       out += c;
       if (c !== " " && c !== "\t") end = i + 1;
     }
     if (!yaml && !cont) q = null;
     masked[li] = out;
   }
-  return { masked, depthAtStart };
-}
-// Find the matching `port` key at the same object/mapping depth as the `host` match on line `i`
-// (up to three lines after or before `i`, stopping at enclosing brackets, blank lines, dedents,
-// YAML document / list-item boundaries, TOML section headers, or another sibling `host` key).
-function d3FindPort(
-  lines: string[],
-  raw: string[],
-  masked: string[],
-  getInfo: (j: number) => D3LineInfo,
-  yaml: boolean,
-  sectionFile: boolean,
-  usedPorts: Set<string>,
-  i: number,
-  h: { start: number; end: number; owner: string },
-  inBrace: boolean,
-): { port: number; key: string } | null {
-  const hostLineInd = lines[i].search(/\S/);
-  const hostYamlInd = yamlIndent(lines[i]);
-  const yamlBlock = yaml && !inBrace;
-
-  // Forward: rest of line `i`, then up to 3 lines after.
-  for (let j = i, depth = 0; j < Math.min(i + 4, lines.length); j++) {
-    if (j > i) {
-      if (!raw[j].trim() || (sectionFile && D3_TOML_SECTION.test(masked[j])) || (yaml && D3_YAML_DOC.test(lines[j]))) break;
-      if (depth === 0 && lines[j].trim()) {
-        if (yamlBlock) {
-          if (yamlDash(lines[j]) && lines[j].search(/\S/) < hostYamlInd) break;
-          const ind = yamlIndent(lines[j]);
-          if (ind < hostYamlInd) break;
-          if (ind > hostYamlInd) continue;
-        } else if (!inBrace && lines[j].search(/\S/) < hostLineInd) break;
-      }
-    }
-    const msk = masked[j], jInfo = getInfo(j), lo = j === i ? h.end : 0;
-    let nextH = lowerBound(jInfo.hosts, lo), nextP = lowerBound(jInfo.ports, lo);
-    let stop = false;
-    for (let k = lo; k < msk.length; k++) {
-      if (depth === 0) {
-        while (nextH < jInfo.hosts.length && jInfo.hosts[nextH].start < k) nextH++;
-        if (nextH < jInfo.hosts.length && jInfo.hosts[nextH].start === k && jInfo.hosts[nextH].owner === h.owner) { stop = true; break; }
-        while (nextP < jInfo.ports.length && jInfo.ports[nextP].start < k) nextP++;
-        if (nextP < jInfo.ports.length && jInfo.ports[nextP].start === k) {
-          const p = jInfo.ports[nextP];
-          if (p.owner === h.owner) {
-            const key = `${j}:${p.start}`;
-            if (!usedPorts.has(key)) return { port: p.port, key };
-          }
-        }
-      }
-      const c = msk[k];
-      if (c === "{" || c === "[" || c === "(") {
-        const close = jInfo.pair[k];
-        if (close > k) {
-          k = close;
-          if (depth === 0) { nextH = lowerBound(jInfo.hosts, k + 1); nextP = lowerBound(jInfo.ports, k + 1); }
-        } else depth++;
-      } else if (c === "}" || c === "]" || c === ")") {
-        if (depth === 0) { stop = true; break; }
-        depth--;
-        if (depth === 0) { nextH = lowerBound(jInfo.hosts, k + 1); nextP = lowerBound(jInfo.ports, k + 1); }
-      }
-    }
-    if (stop) break;
-  }
-
-  // Backward: before `h.start` on line `i`, then up to 3 lines before.
-  for (let j = i, depth = 0; j >= Math.max(0, i - 3); j--) {
-    if (j < i) {
-      if (!raw[j].trim() || (sectionFile && D3_TOML_SECTION.test(masked[j])) || (yaml && D3_YAML_DOC.test(lines[j]))) break;
-      if (yamlBlock) {
-        if (j === i - 1 && yamlDash(lines[i])) break;
-        if (depth === 0 && lines[j].trim()) {
-          const ind = yamlIndent(lines[j]);
-          if (ind < hostYamlInd) break;
-          if (ind > hostYamlInd) continue;
-        }
-      } else if (!inBrace && depth === 0 && lines[j].trim() && lines[j].search(/\S/) < hostLineInd) break;
-    }
-    const msk = masked[j], jInfo = getInfo(j), hi = j === i ? h.start : msk.length;
-    let prevH = lowerBound(jInfo.hosts, hi) - 1, prevP = lowerBound(jInfo.ports, hi) - 1;
-    let stop = false;
-    for (let k = hi - 1; k >= 0; k--) {
-      const c = msk[k];
-      if (c === "}" || c === "]" || c === ")") {
-        const open = jInfo.pair[k];
-        if (open >= 0 && open < k) {
-          k = open;
-          if (depth === 0) { prevH = lowerBound(jInfo.hosts, k) - 1; prevP = lowerBound(jInfo.ports, k) - 1; }
-          continue;
-        }
-        depth++;
-        continue;
-      } else if (c === "{" || c === "[" || c === "(") {
-        if (depth === 0) { stop = true; break; }
-        depth--;
-        if (depth === 0) { prevH = lowerBound(jInfo.hosts, k) - 1; prevP = lowerBound(jInfo.ports, k) - 1; }
-        continue;
-      }
-      if (depth === 0) {
-        while (prevH >= 0 && jInfo.hosts[prevH].start > k) prevH--;
-        if (prevH >= 0 && jInfo.hosts[prevH].start === k && jInfo.hosts[prevH].owner === h.owner) { stop = true; break; }
-        while (prevP >= 0 && jInfo.ports[prevP].start > k) prevP--;
-        if (prevP >= 0 && jInfo.ports[prevP].start === k) {
-          const p = jInfo.ports[prevP];
-          if (p.owner === h.owner) {
-            const key = `${j}:${p.start}`;
-            if (!usedPorts.has(key)) return { port: p.port, key };
-          }
-        }
-      }
-    }
-    if (stop || (yamlBlock && j < i && yamlDash(lines[j]))) break;
-  }
-  return null;
+  return { masked, inStrAtStart };
 }
 function endpoints(lines: string[], raw: string[], file: string): { line: number; target: string }[] {
   const out: { line: number; target: string }[] = [];
@@ -632,50 +491,101 @@ function endpoints(lines: string[], raw: string[], file: string): { line: number
   });
   if (!hasHostWord) return out;
 
+  // Single forward pass with a scope stack: brackets push/pop frames; outside brackets, indentation
+  // pushes/pops frames and YAML `- ` starts a new one; `---` and TOML sections reset the stack.
   const yaml = /\.ya?ml$/i.test(file);
   const sectionFile = D3_SECTION_FILE.test(file);
   const hostRe = yaml ? D3_HOST_KEY_YAML : D3_HOST_KEY;
   const portRe = yaml ? D3_PORT_KEY_YAML : D3_PORT_KEY;
-  const { masked, depthAtStart } = maskFile(lines, file);
-  const lineInfos: (D3LineInfo | undefined)[] = new Array(lines.length);
-  const getInfo = (j: number): D3LineInfo => {
-    let info = lineInfos[j];
-    if (info) return info;
-    const ln = lines[j], msk = masked[j];
-    const hosts: D3LineInfo["hosts"] = [];
-    for (const hm of ln.matchAll(hostRe)) {
+  const { masked, inStrAtStart } = maskFile(lines, file);
+  type Slot = { host?: { line: number; host: string }; port?: { line: number; port: number } };
+  type Frame = { kind: "brace" | "indent"; indent: number; slots: Map<string, Slot> };
+  const newFrame = (kind: Frame["kind"], indent: number): Frame => ({ kind, indent, slots: new Map() });
+  const stack: Frame[] = [newFrame("indent", -1)];
+  let braceCount = 0;
+  const top = () => stack[stack.length - 1];
+  const flushSlot = (s: Slot) => {
+    if (s.host && s.port && Math.abs(s.host.line - s.port.line) <= 3) add(s.host.line, s.host.host, s.port.port);
+    s.host = undefined;
+    s.port = undefined;
+  };
+  const flushFrame = (f: Frame) => { for (const s of f.slots.values()) flushSlot(s); };
+  const popFrame = () => {
+    if (stack.length <= 1) return;
+    const f = stack.pop()!;
+    if (f.kind === "brace") braceCount--;
+    flushFrame(f);
+  };
+  const resetStack = () => { while (stack.length > 1) popFrame(); flushFrame(stack[0]); stack[0].slots.clear(); };
+  const slotOf = (owner: string): Slot => {
+    const slots = top().slots;
+    let s = slots.get(owner);
+    if (!s) slots.set(owner, (s = {}));
+    return s;
+  };
+  const onHost = (owner: string, line: number, host: string) => {
+    const s = slotOf(owner);
+    if (s.host) flushSlot(s);
+    s.host = { line, host };
+  };
+  const onPort = (owner: string, line: number, port: number) => {
+    const s = slotOf(owner);
+    if (s.host) {
+      if (line - s.host.line <= 3) { add(s.host.line, s.host.host, port); s.host = undefined; s.port = undefined; return; }
+      flushSlot(s);
+    }
+    s.port = { line, port };
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i], msk = masked[i];
+    if (!raw[i].trim()) { if (!yaml && braceCount === 0) resetStack(); continue; }
+    if ((yaml && D3_YAML_DOC.test(ln)) || (sectionFile && D3_TOML_SECTION.test(msk))) { resetStack(); continue; }
+    if (!ln.trim()) continue;
+    if (braceCount === 0 && !inStrAtStart[i]) {
+      const rawInd = ln.search(/\S/);
+      if (yaml) {
+        const isDash = /^\s*-(?:\s+|$)/.test(ln);
+        const keyInd = isDash ? yamlIndent(ln) : rawInd;
+        while (stack.length > 1 && top().indent > rawInd) popFrame();
+        if (isDash) stack.push(newFrame("indent", keyInd));
+        else if (top().indent < keyInd) stack.push(newFrame("indent", keyInd));
+      } else {
+        while (stack.length > 1 && top().indent > rawInd) popFrame();
+        if (top().indent < rawInd) stack.push(newFrame("indent", rawInd));
+      }
+    }
+    const hosts: { start: number; end: number; host: string; owner: string; unquoted: boolean }[] = [];
+    if (/host/i.test(ln)) for (const hm of ln.matchAll(hostRe)) {
       if (hm[4] && D3_YAML_NON_HOST.test(hm[4])) continue;
       const op = hm.index + hm[0].search(/[:=]/);
       if (msk[op] !== ":" && msk[op] !== "=") continue;
-      hosts.push({ start: hm.index, end: hm.index + hm[0].length, host: hm[3] ?? hm[4], owner: yaml ? "" : receiverOf(ln, hm.index) });
+      hosts.push({ start: hm.index, end: hm.index + hm[0].length, host: hm[3] ?? hm[4], owner: yaml ? "" : receiverOf(ln, hm.index), unquoted: hm[4] !== undefined });
     }
-    const ports: D3LineInfo["ports"] = [];
-    for (const pm of ln.matchAll(portRe)) {
+    const ports: { start: number; end: number; port: number; owner: string; unquoted: boolean }[] = [];
+    if (/port/i.test(ln)) for (const pm of ln.matchAll(portRe)) {
       const port = Number(pm[3] ?? pm[4]);
       if (port < 1 || port > 65535) continue;
       const op = pm.index + pm[0].search(/[:=]/);
       if (msk[op] !== ":" && msk[op] !== "=") continue;
-      ports.push({ start: pm.index, port, owner: yaml ? "" : receiverOf(ln, pm.index) });
+      ports.push({ start: pm.index, end: pm.index + pm[0].length, port, owner: yaml ? "" : receiverOf(ln, pm.index), unquoted: pm[4] !== undefined });
     }
-    return (lineInfos[j] = { hosts, ports, pair: buildPairOf(msk) });
-  };
-  const usedPorts = new Set<string>();
-  for (let i = 0; i < lines.length; i++) {
-    if (!/host/i.test(lines[i])) continue;
-    const info = getInfo(i);
-    if (!info.hosts.length) continue;
-    let curOpen = depthAtStart[i], prevPos = 0;
-    for (const h of info.hosts) {
-      for (let k = prevPos; k < h.start; k++) {
-        const c = masked[i][k];
-        if (c === "{" || c === "[" || c === "(") curOpen++;
-        else if ((c === "}" || c === "]" || c === ")") && curOpen > 0) curOpen--;
+    const lineEnd = ln.trimEnd().length;
+    for (let k = 0, hi = 0, pi = 0; k < msk.length; k++) {
+      if (hi < hosts.length && hosts[hi].start === k) {
+        const h = hosts[hi++];
+        if (!yaml || braceCount > 0 || !h.unquoted || h.end >= lineEnd) onHost(h.owner, i + 1, h.host);
       }
-      prevPos = h.start;
-      const p = d3FindPort(lines, raw, masked, getInfo, yaml, sectionFile, usedPorts, i, h, curOpen > 0);
-      if (p) { usedPorts.add(p.key); add(i + 1, h.host, p.port); }
+      if (pi < ports.length && ports[pi].start === k) {
+        const p = ports[pi++];
+        if (!yaml || braceCount > 0 || !p.unquoted || p.end >= lineEnd) onPort(p.owner, i + 1, p.port);
+      }
+      const c = msk[k];
+      if (c === "{" || c === "[" || c === "(") { stack.push(newFrame("brace", -1)); braceCount++; }
+      else if ((c === "}" || c === "]" || c === ")") && braceCount > 0) popFrame();
     }
   }
+  resetStack();
   return out;
 }
 

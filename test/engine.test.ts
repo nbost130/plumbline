@@ -1022,6 +1022,9 @@ describe("D3 repeated endpoints", () => {
       "skip2:\n  host: true\n  port: 5432",
       "trailingHost:\n  host: trailing.example extra\n  port: 5432",
       "trailingPort:\n  host: tport.example\n  port: 5432 extra",
+      "commaHost:\n  host: comma-h.example, extra\n  port: 5432",
+      "commaPort:\n  host: comma-p.example\n  port: 5432, extra",
+      "blankYaml:\n  port: 5432\n\n  host: blank-yaml.example",
       "nested:\n  host: nested.example\n  metrics:\n    port: 9000\n  port: 5432",
       "sep:\n  - host: first.example\n  - port: 5432",
       "port: 5432\n---\nhost: across-doc.example",
@@ -1029,7 +1032,7 @@ describe("D3 repeated endpoints", () => {
       'multilineBrace: {\n  host: mbrace.example,\n  note: "hello\n    } world",\n  port: 5432\n}',
     ].join("\n\n") + "\n";
     expect(foundYaml(yml)).toEqual([
-      "db.example:5432", "flow.example:8080", "item.example:7000", "mbrace.example:5432",
+      "blank-yaml.example:5432", "db.example:5432", "flow.example:8080", "item.example:7000", "mbrace.example:5432",
       "mflow.example:8443", "mstr.example:5432", "nested.example:5432", "redis:6379", "zseq.example:5432",
     ]);
     // Unquoted identifiers in TS/JS are variable reads, never host literals.
@@ -1046,9 +1049,12 @@ describe("D3 repeated endpoints", () => {
   test("D3 flags pairs where port comes before host, without borrowing across boundaries", () => {
     const ts = [
       'connect({\n  port: 5432,\n  host: "multi.example",\n});',
+      'connect({\n  host: "blank-in-obj.example",\n\n  port: 5432,\n});',
       'const x = { port: 8443,\n  host: "open.example" };',
       'a.port = 5432;\nb.host = "other-owner.example";',
       'c.port = 5432;\nc.host = "same-owner.example";',
+      'clients[0].port = 5432;\nclients[1].host = "indexed-other.example";',
+      'clients[2].port = 5432;\nclients[2].host = "indexed-same.example";',
       'const prev = { port: 5432 };\nconst cur = {\n  host: "prev.example",\n};',
       'const arr = [\n  { port: 5432 },\n  { host: "arr.example" },\n];',
       'port: 5432\n\nhost: "blank.example"',
@@ -1056,7 +1062,10 @@ describe("D3 repeated endpoints", () => {
       'port = 5432\nhost = "first.example"\nhost = "second.example"',
       'host = "owned.example"\nport = 6379\nhost = "lone.example"',
     ].join("\n\n") + "\n";
-    expect(found(ts)).toEqual(["first.example:5432", "multi.example:5432", "open.example:8443", "owned.example:6379", "same-owner.example:5432"]);
+    expect(found(ts)).toEqual([
+      "blank-in-obj.example:5432", "first.example:5432", "indexed-same.example:5432",
+      "multi.example:5432", "open.example:8443", "owned.example:6379", "same-owner.example:5432",
+    ]);
     const yml = [
       "db:\n  port: 5432\n  host: rev.example",
       "items:\n  - port: 7000\n    host: item.example",
@@ -1089,7 +1098,8 @@ describe("D3 repeated endpoints", () => {
     const objs = `const list = [${Array.from({ length: 5000 }, (_, i) => `{ host: "h${i}.example", port: 5432 }`).join(", ")}];\n`;
     const revObjs = `const list = [${Array.from({ length: 5000 }, (_, i) => `{ port: 5432, host: "r${i}.example" }`).join(", ")}];\n`;
     const nested = `const n = ${'{host:"db.example",child:'.repeat(8000)}null${"}".repeat(8000)};\n`;
-    const dir = repo({ "src/a.ts": schemeNoise, "src/b.ts": objs, "src/c.ts": revObjs, "src/d.ts": nested });
+    const nestedTwoLines = `const n = ${'{host:"db.example",child:'.repeat(8000)}null\n${"}".repeat(8000)};\n`;
+    const dir = repo({ "src/a.ts": schemeNoise, "src/b.ts": objs, "src/c.ts": revObjs, "src/d.ts": nested, "src/e.ts": nestedTwoLines });
     const start = performance.now();
     expect(d3(dir)).toEqual([]);
     expect(performance.now() - start).toBeLessThan(1500);
