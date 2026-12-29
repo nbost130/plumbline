@@ -59,9 +59,11 @@ startup and stops on a bad value.
 **Warn**-tier checks fail CI when a new hit is not in the baseline, and print in pre-commit. **Advisory**
 checks are report lines and never fail.
 
-D3 reads `host:port` inside one literal (in a URL, the authority only), and a quoted `host` with a `port`
-in the same object, on the same line or the next three. It skips tests, docs, config homes, registries,
-env-format files, `image:` tags, `file.ext:line` references and the names of tracked files.
+D3 reads `host:port` inside one literal (including scheme URLs with a single-label host and bracketed
+IPv6; in a URL, the authority only), and `host`/`port` pairs in either order within one object or YAML
+mapping, within three lines (quoted or unquoted keys, and unquoted YAML values). It skips tests, docs,
+config homes, registries, env-format files, `image:` tags, `file.ext:line` references and the names of
+tracked files.
 It does not read what a string is for, so a target that is only mentioned in prose still counts.
 
 Terminal output names the rule, file, line and matched value; source lines appear only with `--json`
