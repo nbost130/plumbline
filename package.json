@@ -5,14 +5,15 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "plumbline": "src/cli.ts",
-    "plumline": "src/cli.ts"
+    "plumbline": "bin/plumbline",
+    "plumline": "bin/plumbline"
   },
   "exports": {
     ".": "./src/engine.ts",
     "./config": "./src/config.ts"
   },
   "files": [
+    "bin",
     "src",
     "README.md",
     "LICENSE"

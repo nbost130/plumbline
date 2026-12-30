@@ -1,0 +1,8 @@
+#!/bin/sh
+# The installed command. Bun reads bunfig.toml (whose `preload` runs code), .env and tsconfig.json from the folder it
+# starts in, and a version-manager shim reads its own config there. That folder may be the untrusted repo being
+# checked, so Bun starts in this package's folder and is told where the caller was. --env-file and not --no-env-file:
+# Bun 1.2 ignores the second without a word.
+from=$PWD
+self=$(readlink -f "$0") && cd "$(dirname "$self")/.." || exit 2
+exec bun --config=/dev/null --env-file=/dev/null src/cli.ts --from "$from" "$@"

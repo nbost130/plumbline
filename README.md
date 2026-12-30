@@ -9,7 +9,8 @@ Measures a repo against its own rules. Each check is a tool, and each repo picks
 `plumbline.json`.
 
 Tool #1, `config-home`, finds configuration values that were typed into code instead of living in the
-repo's **config home**.
+repo's **config home**. Tool #2, `agent-files`, lists what in a repo's agent config runs code on your
+machine or widens what an agent may do. See [agent-files](#agent-files).
 
 The package is named `plumline` (the plum is the b) and installs from GitHub, `github:nbost130/plumbline#<tag>`; it is not on npm. The command answers to both `plumbline` and `plumline`.
 
@@ -22,7 +23,7 @@ The package is named `plumline` (the plum is the b) and installs from GitHub, `g
 }
 ```
 
-- `tools`: the tools this repo runs. Known today: `config-home`. An empty list turns plumbline off.
+- `tools`: the tools this repo runs. Known today: `config-home`, `agent-files`. An empty list turns plumbline off.
 - `baseline`: the accepted-findings file `check` compares against. `--baseline` on the command line wins.
 - `hosts`: where this repo's fleet host names come from (see [Fleet host names](#fleet-host-names)).
 - No file means `config-home` with no baseline. An unknown key or tool, or JSON that does not parse,
@@ -66,7 +67,8 @@ config homes, registries, env-format files, `image:` tags, `file.ext:line` refer
 tracked files.
 It does not read what a string is for, so a target that is only mentioned in prose still counts.
 
-Terminal output names the rule, file, line and matched value; source lines appear only with `--json`
+Terminal output names the rule, file, line and matched value (cut to one short line, with credentials
+removed, for `agent-files`); source lines appear only with `--json`
 and in `added` output. Exit codes: 0 clean, 1 new warn-tier hits, 2 usage error or the check could not
 run (a failure never reads as a pass).
 
@@ -93,6 +95,40 @@ the CLI uses (standard sources, your user config, the repo's `hosts` block), use
 Each copy of a value counts: a line with the same IP twice gives two findings. Both share the line's
 baseline fingerprint, so a baseline holds the count for that line. Editing the line changes its
 fingerprint, so every copy on the edited line is new.
+
+## agent-files
+
+Agents and editors read files from the repo they open, and some of those files run commands. This tool
+lists them, so you can read them before you trust a repo you just cloned:
+
+```sh
+# any directory, with or without a plumbline.json. Run bunx from outside the repo: it prefers a copy the repo supplies
+bunx github:nbost130/plumbline#<tag> check path/to/clone --tools agent-files
+```
+
+It reads `CLAUDE.md` and `AGENTS.md` at any depth, `.claude/settings*.json`, `.claude/hooks/`, `.vscode/*.json`,
+`.mcp.json` and `mcp.json` (Cursor's and VS Code's too), and the Codex, Cursor and Gemini equivalents. All rules are warn tier:
+
+| Rule | Finds |
+|---|---|
+| A0-unreadable | an agent file or folder that cannot be opened, does not parse, is binary or too large, or is a broken link or one that leaves the repo. The list is not complete until it is gone |
+| A1-fetch-run | a download or base64 decode whose output is run (`curl ... \| sh`, `bash <(curl ...)`, `eval(atob(...))`) |
+| A2-remote-package | `npx`, `bunx`, `bun x`, `pnpm dlx`, `uvx` and the like, with a package |
+| A3-hook | every registered hook, status line, credential helper, and task that starts when the folder opens |
+| A4-permission | every allow-list entry, `bypassPermissions`, `dangerously*` switches, auto-approval settings |
+| A5-mcp-server | every MCP server, with its command or URL |
+
+- `--tools` runs exactly the tools it names. The repo's own tool list and baseline are ignored, so a repo
+  cannot switch the check off or accept its own findings.
+- To gate your own repo, put `agent-files` in `plumbline.json` and accept what is there with `--write-baseline`.
+  A new hook, grant or server then fails CI. A change inside a script that a hook already runs does not.
+- It runs in `check` only, not in `staged` or `added`. Fleet host names are masked only when `config-home` runs too.
+- It reads the folder itself, not git's list, so files git ignores count too (`.claude/settings.local.json`, for one).
+  In `node_modules` only files git tracks are read.
+- The installed `plumbline` command starts Bun outside the repo, so it is safe to run inside one. `bun src/cli.ts` is not:
+  Bun first runs the `preload` of a `bunfig.toml` in the current folder.
+- It finds common shapes, not every trick. Not read: skills, agents and commands, plugins a setting enables,
+  `env` values, and ordinary scripts.
 
 ## Declaring the home
 
