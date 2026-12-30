@@ -6,16 +6,15 @@
 // JSON is parsed (comments and trailing commas allowed) and rules see decoded strings, so an escaped
 // "curl" is still found. Everything is warn tier: the baseline is how a repo accepts its own.
 import { readdirSync, readFileSync, realpathSync, statSync, lstatSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { git, mkHit, type Hit } from "./engine";
 
 const INSTRUCTIONS = /(^|\/)(claude(\.local)?|agents(\.override)?)\.md$/i;
 const HOOK_FILES = /(^|\/)\.claude\/hooks\/./i;
 const CONFIG = /(^|\/)(\.claude\/settings[^/]*\.json|\.vscode\/[^/]+\.json|\.cursor\/hooks\.json|\.codex\/(config\.toml|hooks\.json)|\.gemini\/settings\.json|\.?mcp\.json)$/i;
-const AGENT_DIR = /(^|\/)\.(claude(\/hooks)?|vscode|cursor|codex|gemini)$/i; // git lists one of these only when it is a link or submodule
+const AGENT_DIR = /(^|\/)\.(claude(\/hooks)?|vscode|cursor|codex|gemini)$/i; // looked at only when it is a link or a submodule
 const isAgentFile = (f: string) => INSTRUCTIONS.test(f) || HOOK_FILES.test(f) || CONFIG.test(f);
 const MAX_BYTES = 1 << 20;
-const MAX_TOML_BYTES = 1 << 16; // finding a TOML key's line is quadratic
 const MAX_LITERAL = 120;
 const MAX_PER_LINE = 20;
 
@@ -150,15 +149,37 @@ export function parseJsonc(text: string): Node {
   return root;
 }
 
-/** Bun's TOML parser gives no positions, so a key's line is its first mention after its parent's. */
+/** Where a table or key is written, with what is under it; `items` are the entries of an array of tables. */
+type Spot = { line: number; kids: Map<string, Spot>; items?: Spot[] };
+/** Bun's TOML parser gives no positions, so each value takes the line of the header or key that spells its full name. */
 function parseToml(text: string): Node {
-  const lines = text.split("\n");
-  const build = (v: unknown, line: number): Node => {
-    if (Array.isArray(v)) return { line, items: v.map((x) => build(x, line)) };
+  const spot = (line: number): Spot => ({ line, kids: new Map() });
+  const under = (from: Spot, names: string[], line: number): Spot => names.reduce((s, k) => {
+    const parent = s.items?.at(-1) ?? s;
+    if (!parent.kids.has(k)) parent.kids.set(k, spot(line));
+    return parent.kids.get(k)!;
+  }, from);
+  const top = spot(1);
+  let table = top;
+  text.split("\n").forEach((l, i) => {
+    const open = /^\s*(\[?\[?)/.exec(l)!;
+    const part = /\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([\w-]+))\s*(\.?)/y;
+    part.lastIndex = open[0].length;
+    const names: string[] = [];
+    let end = part.lastIndex;
+    for (let m = part.exec(l); m; m = m[4] ? part.exec(l) : null) { names.push(m[1] ?? m[2] ?? m[3]); end = part.lastIndex; }
+    if (l[end] !== (open[1] ? "]" : "=")) return;
+    const at = under(open[1] ? top : table, names, i + 1);
+    if (open[1]) table = at;
+    if (open[1] === "[[") (at.items ??= []).push(spot(i + 1));
+  });
+  const build = (v: unknown, s: Spot | undefined, above: number): Node => {
+    const line = s?.line ?? above;
+    if (Array.isArray(v)) return { line, items: v.map((x, i) => build(x, s?.items?.[i], line)) };
     if (!v || typeof v !== "object" || v instanceof Date) return { line, scalar: v };
-    return { line, props: Object.entries(v).map(([k, x]) => { const at = lines.findIndex((l, n) => n >= line - 1 && l.includes(k)); return [k, build(x, at < 0 ? line : at + 1)]; }) };
+    return { line, props: Object.entries(v).map(([k, x]) => [k, build(x, s?.kids.get(k), line)]) };
   };
-  return build(Bun.TOML.parse(text), 1);
+  return build(Bun.TOML.parse(text), top, 1);
 }
 
 const prop = (n: Node, ...keys: string[]): Node | undefined => n.props?.findLast(([k]) => keys.includes(k))?.[1];
@@ -210,49 +231,70 @@ function configHits(file: string, root: Node, add: Add): void {
 }
 
 // ── Files ─────────────────────────────────────────────────────────────────────────────────────────
-function walk(dir: string, prefix = ""): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
-    e.name === ".git" || e.name === "node_modules" ? [] : e.isDirectory() ? walk(join(dir, e.name), `${prefix}${e.name}/`) : [prefix + e.name]);
-}
-/** Tracked files plus untracked ones git does not ignore; outside a git repo, every file. */
-function listFiles(repo: string): string[] {
-  const r = git(repo, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], [0, 128]);
-  return r.status === 0 ? [...new Set(r.stdout.split("\0").filter(Boolean))] : walk(repo);
+/** The files git tracks under `repo`. The checkout is the folder that holds .git: git's own settings and GIT_* cannot name another. */
+function tracked(repo: string): string[] {
+  let top = repo;
+  while (!lstatSync(join(top, ".git"), { throwIfNoEntry: false })) { if (dirname(top) === top) return []; top = dirname(top); }
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  const prefix = repo === top ? "" : `${relative(top, repo)}/`;
+  return git(top, [`--work-tree=${top}`, "ls-files", "-z", "--cached"], [0], undefined, env).stdout.split("\0").filter((f) => f && f.startsWith(prefix)).map((f) => f.slice(prefix.length));
 }
 
 export function checkAgentFiles(repo: string): { hits: Hit[]; files: number } {
   const hits: Hit[] = [];
   const realRepo = realpathSync(repo);
-  /** The real path when it is inside the repo, null when it is outside, undefined when the file is gone. */
+  /** The real path when it is inside the repo, null when it is outside, undefined when there is nothing there. */
   const resolve = (f: string): string | null | undefined => {
-    try { const p = realpathSync(join(repo, f)); return p === realRepo || p.startsWith(realRepo + sep) ? p : null; }
+    try { const p = realpathSync(join(realRepo, f)); return p === realRepo || p.startsWith(realRepo + sep) ? p : null; }
     catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; }
   };
   const adder = (file: string): Add => (rule, line, literal, full = literal) => { hits.push({ ...mkHit(rule, "warn", file, line, full, clean(literal)), why: WHY[rule] }); };
-  const listed = listFiles(repo).flatMap((f) => {
-    if (!AGENT_DIR.test(f)) return [f];
-    const p = resolve(f);
-    if (p === null) adder(f)("A0-unreadable", 1, "links outside the repo");
-    return p && statSync(p).isDirectory() ? walk(p, `${f}/`) : [];
+  const unread = (f: string, why: string) => adder(f)("A0-unreadable", 1, why);
+  /** Runs `read`; what cannot be read becomes a finding, so a scan with a gap in it never looks complete. */
+  const reading = (f: string, read: () => void) => {
+    try { read(); } catch (e) { if (!f) throw e; unread(f, `could not be read (${(e as NodeJS.ErrnoException).code ?? "error"})`); }
+  };
+
+  // Read from the disk, not from git's list: agents also load files that git ignores.
+  const found = new Set<string>();
+  let packages = false;
+  const walk = (dir: string, prefix: string, linked: boolean): void => reading(prefix.slice(0, -1), () => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === ".git") continue;
+      if (e.name === "node_modules" && e.isDirectory()) packages = true;                       // other people's agent files, by the thousand
+      else if (e.isDirectory()) walk(join(dir, e.name), `${prefix}${e.name}/`, linked);
+      else take(prefix + e.name, linked);
+    }
   });
-  const files = listed.filter(isAgentFile);
-  const known = new Set(files);
-  for (const f of files) {
+  const take = (f: string, linked = false): void => {
+    if (isAgentFile(f)) found.add(f);
+    else if (AGENT_DIR.test(f)) reading(f, () => {
+      const p = resolve(f);
+      if (!p) unread(f, p === null ? "links outside the repo" : "broken link");
+      else if (statSync(p).isDirectory()) { if (linked) unread(f, "a link inside a linked folder"); else walk(p, `${f}/`, true); }
+    });
+  };
+  walk(realRepo, "", false);
+  if (packages) reading("node_modules", () => { for (const f of tracked(realRepo)) if (/(^|\/)node_modules\//.test(f)) take(f); });
+
+  for (const f of [...found].sort()) reading(f, () => {
     const add = adder(f);
     const p = resolve(f);
-    if (p === undefined) continue;                                                              // deleted in the working tree
-    if (p === null) { add("A0-unreadable", 1, "links outside the repo"); continue; }
-    if (lstatSync(join(repo, f)).isSymbolicLink() && known.has(relative(realRepo, p))) continue; // its target is scanned by name
+    if (p === undefined) { if (lstatSync(join(realRepo, f), { throwIfNoEntry: false })) unread(f, "broken link"); return; } // else deleted
+    if (p === null) return unread(f, "links outside the repo");
+    // A second name for a text file counts once. A config's rules depend on its name, so it is read under each.
+    const real = relative(realRepo, p);
+    if (real !== f && !CONFIG.test(f) && !CONFIG.test(real) && found.has(real)) return;
     const st = statSync(p);
-    if (!st.isFile() || st.size > (/\.toml$/i.test(f) ? MAX_TOML_BYTES : MAX_BYTES)) { add("A0-unreadable", 1, st.isFile() ? `too large to check (${st.size} bytes)` : "not a regular file"); continue; }
+    if (!st.isFile() || st.size > MAX_BYTES) return unread(f, st.isFile() ? `too large to check (${st.size} bytes)` : "not a regular file");
     const text = readFileSync(p, "utf8");
-    if (text.includes("\0")) { add("A0-unreadable", 1, "binary file"); continue; }
-    if (!CONFIG.test(f)) { textHits(text, add); continue; }
-    if (!text.trim()) continue;
+    if (text.includes("\0")) return unread(f, "binary file");
+    if (!CONFIG.test(f)) return textHits(text, add);
+    if (!text.trim()) return;
     let root: Node;
     try { root = /\.toml$/i.test(f) ? parseToml(text) : parseJsonc(text); }
-    catch { add("A0-unreadable", 1, "does not parse"); textHits(text, add); continue; }
+    catch { unread(f, "does not parse"); return textHits(text, add); }
     configHits(f, root, add);
-  }
-  return { hits, files: files.length };
+  });
+  return { hits, files: found.size };
 }

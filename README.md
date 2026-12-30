@@ -102,7 +102,7 @@ Agents and editors read files from the repo they open, and some of those files r
 lists them, so you can read them before you trust a repo you just cloned:
 
 ```sh
-# any directory, with or without a plumbline.json; run it from outside the repo
+# any directory, with or without a plumbline.json. Run bunx from outside the repo: it prefers a copy the repo supplies
 bunx github:nbost130/plumbline#<tag> check path/to/clone --tools agent-files
 ```
 
@@ -111,7 +111,7 @@ It reads `CLAUDE.md` and `AGENTS.md` at any depth, `.claude/settings*.json`, `.c
 
 | Rule | Finds |
 |---|---|
-| A0-unreadable | an agent file that does not parse, is binary or too large, or links outside the repo |
+| A0-unreadable | an agent file or folder that cannot be opened, does not parse, is binary or too large, or is a broken link or one that leaves the repo. The list is not complete until it is gone |
 | A1-fetch-run | a download or base64 decode whose output is run (`curl ... \| sh`, `bash <(curl ...)`, `eval(atob(...))`) |
 | A2-remote-package | `npx`, `bunx`, `bun x`, `pnpm dlx`, `uvx` and the like, with a package |
 | A3-hook | every registered hook, status line, credential helper, and task that starts when the folder opens |
@@ -123,8 +123,12 @@ It reads `CLAUDE.md` and `AGENTS.md` at any depth, `.claude/settings*.json`, `.c
 - To gate your own repo, put `agent-files` in `plumbline.json` and accept what is there with `--write-baseline`.
   A new hook, grant or server then fails CI. A change inside a script that a hook already runs does not.
 - It runs in `check` only, not in `staged` or `added`. Fleet host names are masked only when `config-home` runs too.
+- It reads the folder itself, not git's list, so files git ignores count too (`.claude/settings.local.json`, for one).
+  In `node_modules` only files git tracks are read.
+- The installed `plumbline` command starts Bun outside the repo, so it is safe to run inside one. `bun src/cli.ts` is not:
+  Bun first runs the `preload` of a `bunfig.toml` in the current folder.
 - It finds common shapes, not every trick. Not read: skills, agents and commands, plugins a setting enables,
-  `env` values, and ordinary scripts. Run from inside a repo, Bun itself runs that repo's `bunfig.toml` `preload`.
+  `env` values, and ordinary scripts.
 
 ## Declaring the home
 

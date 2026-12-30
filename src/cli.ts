@@ -2,7 +2,7 @@
 // plumbline CLI.
 //
 //   plumbline check [repo] [--tools a,b] [--baseline f] [--write-baseline f] [--json] [--extra-directives f]
-//       CI. Scans tracked files. Exits 1 when a warn-tier hit is not in the baseline. Advisory lines never fail.
+//       CI. Scans tracked files (agent-files: every file on disk). Exits 1 when a warn-tier hit is not in the baseline. Advisory lines never fail.
 //       --tools runs exactly those tools: the repo's own tool list and baseline are ignored, so a repo nobody
 //       has vetted cannot switch the check off or accept its own findings.
 //   plumbline staged [repo] [--block] [--extra-directives f]
@@ -15,6 +15,7 @@
 // Exit codes: 0 clean (or warn-only staged), 1 new warn-tier hits, 2 usage error or the check could not run.
 // Terminal output names rule, file, line and the matched value only; source lines appear only in --json
 // and `added` output, which go to local consumers, so a CI log never carries a neighbouring secret.
+// Control characters are removed from what is printed: a repo chooses its file names, and one could forge a line.
 // Configured fleet host names are private: `check` and `staged` print each one as <host>, case-insensitively,
 // in literals and paths alike, because CI log masking covers only a secret's whole value, not one name in it.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -48,7 +49,9 @@ function parseArgs(args: string[]) {
   }
   return { values, flags, positional };
 }
-const where = (h: Hit) => `${h.file}:${h.line}`;
+/** Repo text without the characters that move the cursor, start a line or cannot be seen. */
+const visible = (s: string) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
+const where = (h: Hit) => `${visible(h.file)}:${h.line}`;
 
 /** Replaces each configured host name with <host>, case-insensitively, where it is not part of a longer word. */
 function hostMasker(hosts: string[]): (s: string) => string {
@@ -84,9 +87,10 @@ function main(argv: string[]): number {
   mask = hostMasker(hosts);
   const out = (s: string) => console.log(mask(s));
   const err = (s: string) => console.error(mask(s));
+  const name = visible(repo);
 
   if (cmd === "check") {
-    if (!cfg.tools.length) { console.log(`plumbline check: ${repo}  no tools enabled in plumbline.json`); return 0; }
+    if (!cfg.tools.length) { console.log(`plumbline check: ${name}  no tools enabled in plumbline.json`); return 0; }
     const r = on ? check(repo, { extraDirectives, hosts }) : { hits: [], homes: [], files: 0 };
     const agent = cfg.tools.includes("agent-files") ? checkAgentFiles(repo) : undefined;
     if (agent) r.hits = [...r.hits, ...agent.hits];
@@ -107,10 +111,10 @@ function main(argv: string[]): number {
     }
     const by = new Map<string, Hit[]>();
     for (const h of hits) { const a = by.get(h.rule); if (a) a.push(h); else by.set(h.rule, [h]); }
-    const scope = [...(on ? [`files=${r.files}`, `homes=${r.homes.join(", ") || "(none)"}`, `hosts=${hosts.length}`] : []), ...(agent ? [`agent-files=${agent.files}`] : [])];
-    out(`plumbline check: ${repo}  ${scope.join("  ")}${base ? "  (new since baseline)" : ""}`);
+    const scope = [...(on ? [`files=${r.files}`, `homes=${visible(r.homes.join(", ")) || "(none)"}`, `hosts=${hosts.length}`] : []), ...(agent ? [`agent-files=${agent.files}`] : [])];
+    out(`plumbline check: ${name}  ${scope.join("  ")}${base ? "  (new since baseline)" : ""}`);
     for (const [rule, hs] of [...by].sort()) out(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
-    for (const h of warn) out(`  NEW ${h.rule} ${where(h)}  ${h.literal}${h.why ? `  (${h.why})` : ""}`);
+    for (const h of warn) out(`  NEW ${h.rule} ${where(h)}  ${visible(h.literal)}${h.why ? `  (${h.why})` : ""}`);
     if (warn.some((h) => !h.why)) out(FIX_HINT);
     if (warn.some((h) => h.why)) out(AGENT_HINT);
     return warn.length ? 1 : 0;
@@ -119,7 +123,7 @@ function main(argv: string[]): number {
   if (cmd === "staged") {
     if (!on) return 0;
     const hs = checkStaged(repo, { extraDirectives, hosts });
-    for (const h of hs) err(`plumbline: ${h.rule} ${where(h)}: ${h.literal}`);
+    for (const h of hs) err(`plumbline: ${h.rule} ${where(h)}: ${visible(h.literal)}`);
     if (hs.length) err(`plumbline: ${hs.length} hard-coded value(s) added.\n${FIX_HINT}`);
     return hs.length && flags.has("--block") ? 1 : 0;
   }
@@ -137,10 +141,12 @@ function main(argv: string[]): number {
 }
 
 try {
-  process.exitCode = main(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  if (args[0] === "--from") process.chdir(args.splice(0, 2)[1]); // set by bin/plumbline; everything is loaded by now
+  process.exitCode = main(args);
 } catch (e) {
-  if (e instanceof Usage) console.error(mask(`plumbline: ${e.message}\n${USAGE}`));
-  else if (e instanceof ConfigError) console.error(mask(`plumbline: ${e.message}`));
-  else console.error(mask(e instanceof Error ? e.message : String(e)));
+  if (e instanceof Usage) console.error(mask(`plumbline: ${visible(e.message)}\n${USAGE}`));
+  else if (e instanceof ConfigError) console.error(mask(`plumbline: ${visible(e.message)}`));
+  else console.error(mask(visible(e instanceof Error ? e.message : String(e))));
   process.exitCode = 2;
 }
