@@ -337,8 +337,9 @@ export function parseBaseline(json: string): string[] {
 
 /** Runs git and throws unless the exit status is allowed: a failed git call must never read as "no findings". */
 export function git(repo: string, args: string[], ok: number[] = [0], timeoutMs?: number): { status: number; stdout: string } {
+  // core.fsmonitor names a command git would run, and the repo's own .git/config can set it.
   // timeoutMs bounds a caller that must not stall (the write-time guard); a timeout throws like any git failure.
-  const r = spawnSync("git", ["-C", repo, "-c", "core.quotePath=false", ...args], { encoding: "utf8", maxBuffer: 1 << 30, ...(timeoutMs ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}) });
+  const r = spawnSync("git", ["-C", repo, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", ...args], { encoding: "utf8", maxBuffer: 1 << 30, ...(timeoutMs ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}) });
   if (r.error) throw r.error;
   if (!ok.includes(r.status ?? -1)) throw new Error(`plumbline: git ${args[0]} failed in ${repo} (exit ${r.status}): ${(r.stderr || "").trim().split("\n")[0]}`);
   return { status: r.status ?? -1, stdout: r.stdout };
