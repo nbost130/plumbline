@@ -1,4 +1,4 @@
 {
- "tools": ["config-home"],
+ "tools": ["config-home", "agent-files"],
  "baseline": "plumbline.baseline.json"
 }

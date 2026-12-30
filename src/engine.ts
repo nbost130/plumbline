@@ -19,9 +19,9 @@ import { isIPv4, isIPv6 } from "node:net";
 export type Tier = "warn" | "advisory";
 // `fp` is the baseline fingerprint: rule + file + hash of the literal and the whole whitespace-normalized
 // line. `text` is a display copy, cut to 150 characters; it is never printed by the CLI unless --json.
-export type Hit = { rule: string; tier: Tier; file: string; line: number; text: string; literal: string; fp: string; value?: string };
+export type Hit = { rule: string; tier: Tier; file: string; line: number; text: string; literal: string; fp: string; value?: string; why?: string };
 // `value` is the raw matched value where `literal` is a description of it (D1a: `--flag value (bound to KEY)`),
-// so a caller that redacts detected values can remove the value itself.
+// so a caller that redacts detected values can remove the value itself. `why` is one plain sentence (agent-files).
 export type Directives = {
   homes: Set<string>;
   registries: Set<string>;
@@ -321,7 +321,7 @@ export const isRegistryText = (file: string, text: string) => parseDirectives(fi
 const fpOf = (rule: string, file: string, literal: string, fullLine: string) =>
   `${rule}|${file}|${createHash("sha1").update(`${literal}\u0000${fullLine.trim().replace(/\s+/g, " ")}`).digest("hex").slice(0, 12)}`;
 export const fingerprint = (h: Hit) => h.fp;
-const mkHit = (rule: string, tier: Tier, file: string, line: number, rawLine: string, literal: string): Hit =>
+export const mkHit = (rule: string, tier: Tier, file: string, line: number, rawLine: string, literal: string): Hit =>
   ({ rule, tier, file, line, text: rawLine.trim().slice(0, 150), literal, fp: fpOf(rule, file, literal, rawLine) });
 /** Hits beyond what the baseline accepts. The baseline is a multiset: N copies of a fingerprint accept N hits. */
 export function newSinceBaseline(hits: Hit[], baseline: string[]): Hit[] {
@@ -336,7 +336,7 @@ export function parseBaseline(json: string): string[] {
 }
 
 /** Runs git and throws unless the exit status is allowed: a failed git call must never read as "no findings". */
-function git(repo: string, args: string[], ok: number[] = [0], timeoutMs?: number): { status: number; stdout: string } {
+export function git(repo: string, args: string[], ok: number[] = [0], timeoutMs?: number): { status: number; stdout: string } {
   // timeoutMs bounds a caller that must not stall (the write-time guard); a timeout throws like any git failure.
   const r = spawnSync("git", ["-C", repo, "-c", "core.quotePath=false", ...args], { encoding: "utf8", maxBuffer: 1 << 30, ...(timeoutMs ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}) });
   if (r.error) throw r.error;

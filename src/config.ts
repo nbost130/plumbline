@@ -30,7 +30,7 @@ import { ConfigError, fleetHosts, hostsFromDir, hostsFromFile, present, readConf
 export { ConfigError };
 
 export const CONFIG_FILE = "plumbline.json";
-export const TOOLS = ["config-home"] as const;
+export const TOOLS = ["config-home", "agent-files"] as const;
 export type Tool = (typeof TOOLS)[number];
 
 export interface HostsConfig {
@@ -52,6 +52,14 @@ export interface RepoConfig {
 
 export const DEFAULTS: RepoConfig = { tools: ["config-home"] };
 
+/** A list of tool names, from plumbline.json or --tools. */
+export function parseTools(t: unknown, source: string): Tool[] {
+  if (!Array.isArray(t) || !t.every((x) => typeof x === "string")) throw new ConfigError(`${source} must be an array of tool names`);
+  for (const x of t) if (!(TOOLS as readonly string[]).includes(x)) throw new ConfigError(`${source} has an unknown tool (known: ${TOOLS.join(", ")})`);
+  if (new Set(t).size !== t.length) throw new ConfigError(`${source} lists a tool twice`);
+  return t as Tool[];
+}
+
 /** `where` is kept on the result as metadata. Messages always say "plumbline.json", never the path, and never
  *  quote a parser excerpt: a path or a line of the file can carry a private host name. */
 export function parseRepoConfig(text: string, where = CONFIG_FILE): RepoConfig {
@@ -67,11 +75,7 @@ export function parseRepoConfig(text: string, where = CONFIG_FILE): RepoConfig {
   for (const k of Object.keys(o)) if (!["$schema", "tools", "baseline", "hosts"].includes(k)) throw new ConfigError(`${source}: has an unknown key (known: $schema, tools, baseline, hosts)`);
   let tools: Tool[] = [...DEFAULTS.tools];
   if ("tools" in o) {
-    const t = o.tools;
-    if (!Array.isArray(t) || !t.every((x) => typeof x === "string")) throw new ConfigError(`${source}: "tools" must be an array of tool names`);
-    for (const x of t) if (!(TOOLS as readonly string[]).includes(x)) throw new ConfigError(`${source}: "tools" has an unknown tool (known: ${TOOLS.join(", ")})`);
-    if (new Set(t).size !== t.length) throw new ConfigError(`${source}: "tools" lists a tool twice`);
-    tools = t as Tool[];
+    tools = parseTools(o.tools, `${source}: "tools"`);
   }
   let baseline: string | undefined;
   if ("baseline" in o) {

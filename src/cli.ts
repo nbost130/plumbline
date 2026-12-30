@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
 // plumbline CLI.
 //
-//   plumbline check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f]
+//   plumbline check [repo] [--tools a,b] [--baseline f] [--write-baseline f] [--json] [--extra-directives f]
 //       CI. Scans tracked files. Exits 1 when a warn-tier hit is not in the baseline. Advisory lines never fail.
+//       --tools runs exactly those tools: the repo's own tool list and baseline are ignored, so a repo nobody
+//       has vetted cannot switch the check off or accept its own findings.
 //   plumbline staged [repo] [--block] [--extra-directives f]
 //       pre-commit. Added lines of staged files, warn-tier rules. Warns and passes unless --block.
 //   plumbline added <repo> <file> < text
@@ -17,17 +19,19 @@
 // in literals and paths alike, because CI log masking covers only a secret's whole value, not one name in it.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { check, checkAdded, checkStaged, newSinceBaseline, parseBaseline, repoDirectives, isRegistryText, readRegularFile, type Hit } from "./engine";
-import { loadRepoConfig, resolveHosts, ConfigError } from "./config";
+import { checkAgentFiles } from "./agent-files";
+import { loadRepoConfig, parseTools, resolveHosts, ConfigError, type RepoConfig } from "./config";
 import pkg from "../package.json" with { type: "json" };
 
 const FIX_HINT =
   "Move the value into the config home (with its default) or a host override file. If this file is a\n" +
   "deliberate table of host values, mark it with a `plumbline: registry` comment.";
-const USAGE = "usage: plumbline check [repo] [--baseline f] [--write-baseline f] [--json] [--extra-directives f] | staged [repo] [--block] [--extra-directives f] | added <repo> <file> < text | --version";
+const AGENT_HINT = "Read each line above before you work in this repo. If it is yours and expected, accept it in the baseline.";
+const USAGE = "usage: plumbline check [repo] [--tools a,b] [--baseline f] [--write-baseline f] [--json] [--extra-directives f] | staged [repo] [--block] [--extra-directives f] | added <repo> <file> < text | --version";
 class Usage extends Error {}
 
 function parseArgs(args: string[]) {
-  const VALUED = new Set(["--baseline", "--write-baseline", "--extra-directives"]);
+  const VALUED = new Set(["--tools", "--baseline", "--write-baseline", "--extra-directives"]);
   const BOOL = new Set(["--json", "--block"]);
   const values = new Map<string, string>();
   const flags = new Set<string>();
@@ -57,6 +61,13 @@ function hostMasker(hosts: string[]): (s: string) => string {
 // Set once the host names are known; every later line, errors included, goes through it.
 let mask: (s: string) => string = (s) => s;
 
+function repoConfig(repo: string, only: string | undefined): RepoConfig {
+  if (only === undefined) return loadRepoConfig(repo);
+  const tools = parseTools(only.split(","), "--tools");
+  // config-home still needs the repo's `hosts` block; agent-files alone reads nothing from plumbline.json.
+  return tools.includes("config-home") ? { ...loadRepoConfig(repo), tools, baseline: undefined } : { tools };
+}
+
 function main(argv: string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === "--version" || cmd === "version") { console.log(pkg.version); return 0; }
@@ -66,7 +77,8 @@ function main(argv: string[]): number {
 
   if (!["check", "staged", "added"].includes(cmd ?? "")) throw new Usage(cmd ? `unknown command ${cmd}` : "missing command");
   const repo = positional[0] ?? ".";
-  const cfg = loadRepoConfig(repo);
+  if (values.has("--tools") && cmd !== "check") throw new Usage("--tools works with check only");
+  const cfg = repoConfig(repo, values.get("--tools"));
   const on = cfg.tools.includes("config-home");
   const hosts = on ? resolveHosts(cfg, repo) : [];
   mask = hostMasker(hosts);
@@ -74,8 +86,10 @@ function main(argv: string[]): number {
   const err = (s: string) => console.error(mask(s));
 
   if (cmd === "check") {
-    if (!on) { console.log(`plumbline check: ${repo}  no tools enabled in plumbline.json`); return 0; }
-    const r = check(repo, { extraDirectives, hosts });
+    if (!cfg.tools.length) { console.log(`plumbline check: ${repo}  no tools enabled in plumbline.json`); return 0; }
+    const r = on ? check(repo, { extraDirectives, hosts }) : { hits: [], homes: [], files: 0 };
+    const agent = cfg.tools.includes("agent-files") ? checkAgentFiles(repo) : undefined;
+    if (agent) r.hits = [...r.hits, ...agent.hits];
     const wb = values.get("--write-baseline");
     if (wb) {
       writeFileSync(wb, JSON.stringify(r.hits.map((h) => h.fp).sort(), null, 1) + "\n");
@@ -88,15 +102,17 @@ function main(argv: string[]): number {
     const warn = hits.filter((h) => h.tier === "warn");
     if (flags.has("--json")) {
       // Masked value by value, never over the serialized text, so a name like "1" cannot break the JSON.
-      console.log(JSON.stringify({ repo, files: r.files, homes: r.homes, hits }, (_k, v) => (typeof v === "string" ? mask(v) : v), 1));
+      console.log(JSON.stringify({ repo, files: r.files, homes: r.homes, agentFiles: agent?.files, hits }, (_k, v) => (typeof v === "string" ? mask(v) : v), 1));
       return warn.length ? 1 : 0;
     }
     const by = new Map<string, Hit[]>();
     for (const h of hits) { const a = by.get(h.rule); if (a) a.push(h); else by.set(h.rule, [h]); }
-    out(`plumbline check: ${repo}  files=${r.files}  homes=${r.homes.join(", ") || "(none)"}  hosts=${hosts.length}${base ? "  (new since baseline)" : ""}`);
+    const scope = [...(on ? [`files=${r.files}`, `homes=${r.homes.join(", ") || "(none)"}`, `hosts=${hosts.length}`] : []), ...(agent ? [`agent-files=${agent.files}`] : [])];
+    out(`plumbline check: ${repo}  ${scope.join("  ")}${base ? "  (new since baseline)" : ""}`);
     for (const [rule, hs] of [...by].sort()) out(`  ${hs[0].tier.padEnd(8)} ${rule}: ${hs.length}`);
-    for (const h of warn) out(`  NEW ${h.rule} ${where(h)}  ${h.literal}`);
-    if (warn.length) out(FIX_HINT);
+    for (const h of warn) out(`  NEW ${h.rule} ${where(h)}  ${h.literal}${h.why ? `  (${h.why})` : ""}`);
+    if (warn.some((h) => !h.why)) out(FIX_HINT);
+    if (warn.some((h) => h.why)) out(AGENT_HINT);
     return warn.length ? 1 : 0;
   }
 
